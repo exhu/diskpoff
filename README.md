@@ -103,6 +103,9 @@ is not written to the error log. Unlocking with a key file is not supported.
 `build.sh` passes the current commit hash to the compiler as the version shown in the TUI. A binary
 built with a plain `odin build` works too, but shows `unknown`.
 
+For a smaller binary, run `./build.sh --release`. It optimizes for size and strips symbols; runtime
+checks stay enabled.
+
 To run the tests:
 
 ```bash
