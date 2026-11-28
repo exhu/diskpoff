@@ -16,7 +16,9 @@ run :: proc() -> int {
 	}
 
 	if !terminal_enter() {
-		fmt.eprintln("Fatal error: cannot set up the terminal.")
+		message :: "Fatal error: cannot set up the terminal."
+		log_error(message)
+		fmt.eprintln(message)
 		return 1
 	}
 	defer terminal_leave()

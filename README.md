@@ -13,6 +13,31 @@ It is a port of the D program in `diskpoff-tui-d/`.
 - **Safe power off**: unmounts and locks everything on a disk, then runs `udisksctl power-off`.
   It refuses to do anything if swap is active on the disk.
 - **Status line**: shows a spinner while a command runs, and reports errors.
+- **Error log**: errors are appended, with UTC timestamps, to
+  `$XDG_STATE_HOME/diskpoff-tui/errors.log` (by default `~/.local/state/diskpoff-tui/errors.log`).
+
+## Protection
+
+Everything is listed, but not everything can be unmounted or powered off.
+
+- **System disk** (marked `[system]`): a disk holding `/`, `/boot`, `/boot/efi`, `/efi`, `/usr` or
+  `/var`, even if it is external. `U` and `P` are refused for the disk and its partitions.
+- **Internal disk** (marked `[internal]`): a disk that `lsblk` reports as neither hotplug nor
+  removable, and not connected over USB. `U` and `P` are refused in the same way. `M` still works,
+  but what it mounts there cannot be unmounted in this program.
+- **Swap partitions**: `U` is refused on them. While swap is active, `P` is refused for its disk,
+  and `U` on the disk unmounts the rest but does not lock a LUKS container that holds the swap.
+
+A SATA port with hotplug enabled in the firmware makes its disk count as external. An external disk
+that is reported as none of hotplug, removable or USB counts as internal.
+
+Before `M`, `U` and `P` the disks are queried again. Nothing is done if the selected device is gone,
+or its disk has a different name or serial number. Keys typed while an operation runs are ignored.
+
+## Known limitations
+
+- Locking a LUKS container fails if LVM volumes inside it are still active.
+- A device mounted in several places may need `U` more than once.
 
 ## Keybindings
 
@@ -56,8 +81,7 @@ odin test src -out:build/diskpoff-test
 
 ## TODO
 
-See [TODO.md](TODO.md). Note that internal disks, including the system disk, are listed too and are
-not fully protected from `U` and `P`.
+See [TODO.md](TODO.md).
 
 ## License
 

@@ -101,6 +101,11 @@ terminal_leave :: proc() {
 	posix.tcsetattr(posix.STDIN_FILENO, .TCSAFLUSH, &original_termios)
 }
 
+// Throws away input that has not been read yet
+discard_input :: proc() {
+	posix.tcflush(posix.STDIN_FILENO, .TCIFLUSH)
+}
+
 // Returns true if stdin has data (or hung up) within `timeout_ms`.
 @(private = "file")
 input_ready :: proc(timeout_ms: i32) -> bool {

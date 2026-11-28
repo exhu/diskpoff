@@ -9,6 +9,17 @@ import "core:unicode/utf8"
 
 SWAP_MOUNTPOINT :: "[SWAP]"
 
+// A filesystem mounted at one of these marks its disk as the system disk
+@(private = "file")
+SYSTEM_MOUNTPOINTS := [?]string{"/", "/boot", "/boot/efi", "/efi", "/usr", "/var"}
+
+// Why a disk must not be unmounted or powered off
+Protection :: enum {
+	None,
+	Internal, // built into the machine
+	System, // the running system lives on it, even if it is an external disk
+}
+
 // State of a block device node together with everything below it.
 Subtree_State :: struct {
 	mounted_count:        int, // mounted filesystems, swap excluded
@@ -34,12 +45,15 @@ Disk_Info :: struct {
 	name:        string, // e.g. Samsung T7 or sdb
 	serial:      string, // e.g. 25074E933396 or "-"
 	fstype:      string, // set when a filesystem sits directly on the disk
+	protection:  Protection,
 	partitions:  []Partition_Info,
 	using state: Subtree_State,
 }
 
 Parsed_Node :: struct {
 	name, path, model, vendor, serial, size, type, fstype, label: string,
+	tran:                                                        string, // transport: usb, nvme, sata, ...
+	hotplug, rm:                                                 bool,
 	mountpoints:                                                 []string,
 	children:                                                    []Parsed_Node,
 }
@@ -75,6 +89,13 @@ json_string :: proc(obj: json.Object, key: string) -> string {
 		return "true" if v else "false"
 	}
 	return ""
+}
+
+// Older versions of lsblk print flags as "1"/"0" instead of true/false
+@(private = "file")
+json_flag :: proc(obj: json.Object, key: string) -> bool {
+	value := json_string(obj, key)
+	return value == "true" || value == "1"
 }
 
 @(private = "file")
@@ -115,6 +136,9 @@ parse_node :: proc(obj: json.Object) -> (node: Parsed_Node) {
 	node.type = json_string(obj, "type")
 	node.fstype = json_string(obj, "fstype")
 	node.label = json_string(obj, "label")
+	node.tran = json_string(obj, "tran")
+	node.hotplug = json_flag(obj, "hotplug")
+	node.rm = json_flag(obj, "rm")
 	node.mountpoints = json_mountpoints(obj)
 
 	if list, ok := obj["children"].(json.Array); ok {
@@ -132,6 +156,7 @@ parse_node :: proc(obj: json.Object) -> (node: Parsed_Node) {
 @(private = "file")
 collect_state :: proc(node: Parsed_Node, state: ^Subtree_State) {
 	// Process children first (depth-first)
+	swap_count_before := len(state.swap_paths)
 	for child in node.children {
 		collect_state(child, state)
 	}
@@ -157,8 +182,39 @@ collect_state :: proc(node: Parsed_Node, state: ^Subtree_State) {
 	// A LUKS container with children is unlocked
 	if node.fstype == "crypto_LUKS" && len(node.children) > 0 {
 		state.crypt_unlocked_count += 1
-		append_unique(&state.crypt_lock_paths, node.path)
+		// Locking it would pull the device from under active swap, so leave it unlocked
+		if len(state.swap_paths) == swap_count_before {
+			append_unique(&state.crypt_lock_paths, node.path)
+		}
 	}
+}
+
+@(private = "file")
+has_system_mountpoint :: proc(node: Parsed_Node) -> bool {
+	for mountpoint in node.mountpoints {
+		if slice.contains(SYSTEM_MOUNTPOINTS[:], mountpoint) {
+			return true
+		}
+	}
+	for child in node.children {
+		if has_system_mountpoint(child) {
+			return true
+		}
+	}
+	return false
+}
+
+// A disk counts as external if it is hotplug, removable or on USB. Not every external
+// disk sets all of these. If lsblk reports none of them, the disk stays protected.
+@(private = "file")
+disk_protection :: proc(node: Parsed_Node) -> Protection {
+	switch {
+	case has_system_mountpoint(node):
+		return .System
+	case node.hotplug || node.rm || node.tran == "usb":
+		return .None
+	}
+	return .Internal
 }
 
 @(private = "file")
@@ -183,6 +239,7 @@ disk_from_node :: proc(node: Parsed_Node) -> (disk: Disk_Info) {
 	disk.path = node.path
 	disk.serial = node.serial if node.serial != "" else "-"
 	disk.fstype = node.fstype
+	disk.protection = disk_protection(node)
 
 	// Construct friendly name/model
 	switch {
@@ -234,7 +291,7 @@ parse_lsblk_json :: proc(text: string, allocator := context.allocator) -> (disks
 	return result[:], true
 }
 
-@(private = "file")
+// True for swap partitions, whether the swap is active or not
 is_swap_partition :: proc(part: Partition_Info) -> bool {
 	return part.fstype == "swap" || part.type == "swap" || slice.contains(part.mountpoints, SWAP_MOUNTPOINT)
 }

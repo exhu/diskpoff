@@ -1,7 +1,9 @@
 package main
 
 import "core:mem/virtual"
+import "core:os"
 import "core:slice"
+import "core:strings"
 import "core:testing"
 
 SAMPLE_JSON :: `{"blockdevices": [
@@ -12,7 +14,7 @@ SAMPLE_JSON :: `{"blockdevices": [
 		 "fstype": "vfat", "size": "28.8G", "label": "SANDISK"}
 	]},
 	{"name": "sdc", "path": "/dev/sdc", "model": "Portable SSD", "serial": "1122334455",
-	 "type": "disk", "mountpoints": [null], "size": "500G", "vendor": "Samsung", "children": [
+	 "tran": "usb", "type": "disk", "mountpoints": [null], "size": "500G", "vendor": "Samsung", "children": [
 		{"name": "sdc1", "path": "/dev/sdc1", "type": "part", "fstype": "crypto_LUKS",
 		 "mountpoints": [null], "size": "500G", "children": [
 			{"name": "luks-backup", "path": "/dev/mapper/luks-backup", "type": "crypt",
@@ -57,6 +59,31 @@ WHOLE_DISK_JSON :: `{"blockdevices": [
 	{"name": "sdb", "type": "disk", "fstype": "swap", "mountpoints": ["[SWAP]"]},
 	{"name": "sdc", "type": "disk", "fstype": "crypto_LUKS", "mountpoints": [null]},
 	{"name": "sdd", "type": "disk", "fstype": "ext4", "mountpoints": [null]}
+]}`
+
+// Disks for the tests that call operations. The paths do not exist, so that a broken
+// guard cannot touch a real disk.
+PROTECTION_JSON :: `{"blockdevices": [
+	{"name": "test-system", "path": "/dev/test-system", "tran": "usb", "hotplug": true, "rm": true,
+	 "type": "disk", "children": [
+		{"path": "/dev/test-system1", "type": "part", "fstype": "ext4", "mountpoints": ["/"]}
+	]},
+	{"name": "test-internal", "path": "/dev/test-internal", "tran": "sata", "hotplug": false, "rm": false,
+	 "type": "disk", "children": [
+		{"path": "/dev/test-internal1", "type": "part", "fstype": "ext4", "mountpoints": ["/mnt/data"]}
+	]},
+	{"name": "test-unknown", "path": "/dev/test-unknown", "type": "disk"},
+	{"name": "test-usb", "path": "/dev/test-usb", "tran": "usb", "hotplug": false, "rm": false, "type": "disk"},
+	{"name": "test-flags", "path": "/dev/test-flags", "hotplug": "1", "rm": "0", "type": "disk"},
+	{"name": "test-card", "path": "/dev/test-card", "rm": true, "type": "disk"},
+	{"name": "test-swap", "path": "/dev/test-swap", "hotplug": true, "type": "disk", "children": [
+		{"path": "/dev/test-swap1", "type": "part", "fstype": "swap", "mountpoints": ["[SWAP]"]}
+	]},
+	{"name": "test-luks", "path": "/dev/test-luks", "hotplug": true, "type": "disk", "children": [
+		{"path": "/dev/test-luks1", "type": "part", "fstype": "crypto_LUKS", "children": [
+			{"path": "/dev/mapper/test-swap", "type": "crypt", "fstype": "swap", "mountpoints": ["[SWAP]"]}
+		]}
+	]}
 ]}`
 
 @(private = "file")
@@ -126,7 +153,8 @@ test_swap_is_not_mounted :: proc(t: ^testing.T) {
 	expect_paths(t, nvme.mount_paths[:], {"/dev/nvme0n1p1", "/dev/mapper/vg-root"})
 	expect_paths(t, nvme.swap_paths[:], {"/dev/mapper/vg-swap"})
 	expect_paths(t, nvme.partitions[1].mount_paths[:], {"/dev/mapper/vg-root"})
-	expect_paths(t, nvme.partitions[1].crypt_lock_paths[:], {"/dev/nvme0n1p2"})
+	// The container holding the active swap must not be locked
+	expect_paths(t, nvme.partitions[1].crypt_lock_paths[:], {})
 
 	sdd := disks[1]
 	testing.expect_value(t, sdd.name, "sdd")
@@ -136,19 +164,99 @@ test_swap_is_not_mounted :: proc(t: ^testing.T) {
 }
 
 @(test)
-test_power_off_refused_with_active_swap :: proc(t: ^testing.T) {
+test_protection :: proc(t: ^testing.T) {
 	arena: virtual.Arena
 	defer virtual.arena_destroy(&arena)
-	disks := parse(t, &arena, COMPLEX_JSON)
+	disks := parse(t, &arena, PROTECTION_JSON)
 
-	// Fails before running any command
-	result := power_off_disk(disks[0])
-	testing.expect(t, !result.success)
+	expected := [?]Protection{.System, .Internal, .Internal, .None, .None, .None, .None, .None}
+	testing.expect_value(t, len(disks), len(expected))
+	for disk, i in disks {
+		testing.expectf(t, disk.protection == expected[i], "%s: got %v", disk.path, disk.protection)
+	}
+
+	// The system is found below LUKS and LVM too
+	complex := parse(t, &arena, COMPLEX_JSON)
+	testing.expect_value(t, complex[0].protection, Protection.System)
+}
+
+@(test)
+test_protected_disks_are_refused :: proc(t: ^testing.T) {
+	arena: virtual.Arena
+	defer virtual.arena_destroy(&arena)
+	disks := parse(t, &arena, PROTECTION_JSON)
+	system, internal := disks[0], disks[1]
+
 	testing.expect_value(
 		t,
-		result.message,
-		"Cannot power off /dev/nvme0n1: swap is active on /dev/mapper/vg-swap (run swapoff first).",
+		power_off_disk(system).message,
+		"Cannot power off /dev/test-system: it is the system disk (protected).",
 	)
+	testing.expect_value(
+		t,
+		unmount_and_lock_disk(internal).message,
+		"Cannot unmount /dev/test-internal: it is an internal disk (protected).",
+	)
+	for disk in ([]Disk_Info{system, internal}) {
+		part := disk.partitions[0]
+		testing.expect(t, !power_off_disk(disk).success)
+		testing.expect(t, !unmount_and_lock_disk(disk).success)
+		testing.expect(t, !unmount_and_lock_partition(disk, part.path, part.state).success)
+	}
+}
+
+@(test)
+test_active_swap_is_protected :: proc(t: ^testing.T) {
+	arena: virtual.Arena
+	defer virtual.arena_destroy(&arena)
+	disks := parse(t, &arena, PROTECTION_JSON)
+	swap, luks := disks[6], disks[7]
+
+	// All of these finish without running any command
+	testing.expect_value(
+		t,
+		power_off_disk(swap).message,
+		"Cannot power off /dev/test-swap: swap is active on /dev/test-swap1 (run swapoff first).",
+	)
+	testing.expect_value(
+		t,
+		unmount_and_lock_disk(swap).message,
+		"Nothing to unmount on /dev/test-swap: active swap on /dev/test-swap1 is protected.",
+	)
+
+	testing.expect_value(t, luks.crypt_unlocked_count, 1)
+	testing.expect(t, !has_work(luks.state))
+	testing.expect(t, !power_off_disk(luks).success)
+	part := luks.partitions[0]
+	testing.expect_value(
+		t,
+		unmount_and_lock_partition(luks, part.path, part.state).message,
+		"Nothing to unmount on /dev/test-luks1: active swap on /dev/mapper/test-swap is protected.",
+	)
+}
+
+@(test)
+test_error_log :: proc(t: ^testing.T) {
+	testing.expect_value(t, error_log_dir("/state", "/home/u"), "/state/diskpoff-tui")
+	testing.expect_value(t, error_log_dir("", "/home/u"), "/home/u/.local/state/diskpoff-tui")
+	testing.expect_value(t, error_log_dir("relative", "/home/u"), "/home/u/.local/state/diskpoff-tui")
+	testing.expect_value(t, error_log_dir("", ""), "")
+
+	temp, temp_err := os.make_directory_temp("", "diskpoff-test-*", context.temp_allocator)
+	testing.expect(t, temp_err == nil)
+	defer os.remove_all(temp)
+
+	dir := strings.concatenate({temp, "/a/b"}, context.temp_allocator)
+	testing.expect(t, append_to_log(dir, "first"))
+	testing.expect(t, append_to_log(dir, "second"))
+
+	path := strings.concatenate({dir, "/errors.log"}, context.temp_allocator)
+	data, read_err := os.read_entire_file(path, context.temp_allocator)
+	testing.expect(t, read_err == nil)
+	lines := strings.split_lines(strings.trim_space(string(data)), context.temp_allocator)
+	testing.expect_value(t, len(lines), 2)
+	testing.expect(t, strings.has_suffix(lines[0], "Z first"))
+	testing.expect(t, strings.has_suffix(lines[1], "Z second"))
 }
 
 @(private = "file")
@@ -187,9 +295,9 @@ test_mount_candidates :: proc(t: ^testing.T) {
 
 @(test)
 test_idle_partition_unmount :: proc(t: ^testing.T) {
-	result := unmount_and_lock_partition("/dev/sdd1", {})
+	result := unmount_and_lock_partition({}, "/dev/test-sdd1", {})
 	testing.expect(t, result.success)
-	testing.expect_value(t, result.message, "Partition /dev/sdd1 is not mounted or unlocked.")
+	testing.expect_value(t, result.message, "Nothing is mounted or unlocked on /dev/test-sdd1.")
 }
 
 @(test)

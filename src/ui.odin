@@ -45,6 +45,9 @@ Ui_Row :: struct {
 	type:       Row_Type,
 	disk_index: int,
 	path:       string, // node device path, e.g. /dev/sdb or /dev/sdb1
+	disk_path:  string, // path of the disk the row belongs to
+	is_swap:    bool,
+	is_locked:  bool, // locked LUKS container
 	dev_col:    string,
 	name_col:   string,
 	serial_col: string,
@@ -79,11 +82,21 @@ app_destroy :: proc(app: ^App) {
 	strings.builder_destroy(&app.status)
 }
 
+// Changes the status line without logging, for messages that are shown again
 @(private = "file")
-set_status :: proc(app: ^App, type: Status_Type, message: string) {
+show_status :: proc(app: ^App, type: Status_Type, message: string) {
 	strings.builder_reset(&app.status)
 	strings.write_string(&app.status, message)
 	app.status_type = type
+}
+
+// Reports a new status. Errors also go to the log file.
+@(private = "file")
+set_status :: proc(app: ^App, type: Status_Type, message: string) {
+	show_status(app, type, message)
+	if type == .Error {
+		log_error(message)
+	}
 }
 
 @(private = "file")
@@ -159,6 +172,9 @@ append_partition_rows :: proc(app: ^App, parts: []Partition_Info, disk_index: in
 			type = .Partition,
 			disk_index = disk_index,
 			path = part.path,
+			disk_path = app.disks[disk_index].path,
+			is_swap = is_swap_partition(part),
+			is_locked = part.fstype == "crypto_LUKS" && len(part.children) == 0,
 			dev_col = strings.concatenate({prefix, branch, part.path}, allocator),
 			name_col = strings.concatenate({" ", partition_description(part, allocator)}, allocator),
 			serial_col = " -",
@@ -173,13 +189,44 @@ append_partition_rows :: proc(app: ^App, parts: []Partition_Info, disk_index: in
 	}
 }
 
+// Index of the row showing `path` on the disk `disk_path`, or -1
+@(private = "file")
+find_row :: proc(app: ^App, path, disk_path: string) -> int {
+	for row, i in app.rows {
+		if row.path == path && app.disks[row.disk_index].path == disk_path {
+			return i
+		}
+	}
+	return -1
+}
+
+// `app.disks` may already hold new data while the rows still show the old one.
+// The selection stays on the same device, so that a following U or P cannot hit
+// another one just because rows above it appeared or disappeared.
 @(private = "file")
 rebuild_rows :: proc(app: ^App) {
+	selected_path, selected_disk_path: string
+	if app.selected >= 0 && app.selected < len(app.rows) {
+		row := app.rows[app.selected]
+		selected_path = strings.clone(row.path, context.temp_allocator)
+		selected_disk_path = strings.clone(row.disk_path, context.temp_allocator)
+	}
+
 	virtual.arena_free_all(&app.rows_arena)
 	allocator := virtual.arena_allocator(&app.rows_arena)
 	app.rows = make([dynamic]Ui_Row, allocator)
 
 	for disk, i in app.disks {
+		// Mark the disks on which U and P are refused
+		tag := ""
+		switch disk.protection {
+		case .None:
+		case .Internal:
+			tag = "[internal] "
+		case .System:
+			tag = "[system] "
+		}
+
 		mnt_col := " 0"
 		if total := total_mounted_or_unlocked(disk.state); total > 0 {
 			mnt_col = fmt.aprintf(
@@ -193,8 +240,9 @@ rebuild_rows :: proc(app: ^App) {
 			type = .Device,
 			disk_index = i,
 			path = disk.path,
+			disk_path = disk.path,
 			dev_col = strings.concatenate({" ", disk.path}, allocator),
-			name_col = strings.concatenate({" ", disk.name}, allocator),
+			name_col = strings.concatenate({" ", tag, disk.name}, allocator),
 			serial_col = strings.concatenate({" ", disk.serial}, allocator),
 			mnt_col = mnt_col,
 			state = disk.state,
@@ -205,13 +253,21 @@ rebuild_rows :: proc(app: ^App) {
 		}
 	}
 
+	// If the selected partition is gone, fall back to its disk
+	index := find_row(app, selected_path, selected_disk_path)
+	if index < 0 {
+		index = find_row(app, selected_disk_path, selected_disk_path)
+	}
+	if index >= 0 {
+		app.selected = index
+	}
 	app.selected = clamp(app.selected, 0, max(0, len(app.rows) - 1))
 }
 
 // ---- Actions ----
 
 @(private = "file")
-refresh_disks :: proc(app: ^App, preserve_status := false) {
+refresh_disks :: proc(app: ^App, preserve_status := false) -> bool {
 	previous_message := strings.clone(strings.to_string(app.status), context.temp_allocator)
 	previous_type := app.status_type
 
@@ -220,7 +276,7 @@ refresh_disks :: proc(app: ^App, preserve_status := false) {
 	disks, error_message := fetch_disks(&app.disk_arenas[next], busy_handler(app))
 	if error_message != "" {
 		set_status(app, .Error, error_message)
-		return
+		return false
 	}
 
 	// The rows still point into the old arena, so rebuild them before releasing it
@@ -231,11 +287,12 @@ refresh_disks :: proc(app: ^App, preserve_status := false) {
 	virtual.arena_free_all(&app.disk_arenas[old])
 
 	if preserve_status {
-		set_status(app, previous_type, previous_message)
+		show_status(app, previous_type, previous_message)
 	} else {
 		plural := "" if len(disks) == 1 else "s"
 		set_status(app, .Success, fmt.tprintf("Disks refreshed (%d device%s found).", len(disks), plural))
 	}
+	return true
 }
 
 @(private = "file")
@@ -275,9 +332,35 @@ handle_enter :: proc(app: ^App) {
 	}
 }
 
+// Queries the disks again before an operation, and returns the selected row in the
+// fresh list. The list on screen may be old, and a name like /dev/sdb may meanwhile
+// belong to another disk, which must not be operated on.
+@(private = "file")
+refresh_selected_row :: proc(app: ^App) -> (row: Ui_Row, ok: bool) {
+	old := selected_row(app) or_return
+	old_disk := app.disks[old.disk_index]
+	// The refresh releases the old strings
+	path := strings.clone(old.path, context.temp_allocator)
+	disk_path := strings.clone(old.disk_path, context.temp_allocator)
+	name := strings.clone(old_disk.name, context.temp_allocator)
+	serial := strings.clone(old_disk.serial, context.temp_allocator)
+
+	refresh_disks(app) or_return
+
+	if index := find_row(app, path, disk_path); index >= 0 {
+		row = app.rows[index]
+		disk := app.disks[row.disk_index]
+		if disk.name == name && disk.serial == serial {
+			return row, true
+		}
+	}
+	set_status(app, .Error, fmt.tprintf("%s has changed or is gone, nothing was done.", path))
+	return {}, false
+}
+
 @(private = "file")
 handle_mount :: proc(app: ^App) {
-	row, ok := selected_row(app)
+	row, ok := refresh_selected_row(app)
 	if !ok {
 		return
 	}
@@ -286,7 +369,14 @@ handle_mount :: proc(app: ^App) {
 	case .Device:
 		set_result_status(app, mount_disk_partitions(app.disks[row.disk_index], busy_handler(app)))
 	case .Partition:
-		if slice.contains(row.state.mount_paths[:], row.path) {
+		switch {
+		case row.is_swap:
+			set_status(app, .Error, fmt.tprintf("Cannot mount %s: it is a swap partition.", row.path))
+			return
+		case row.is_locked:
+			set_status(app, .Error, fmt.tprintf("Cannot mount %s: unlock the LUKS container first.", row.path))
+			return
+		case slice.contains(row.state.mount_paths[:], row.path):
 			set_status(app, .Success, fmt.tprintf("Partition %s is already mounted.", row.path))
 			return
 		}
@@ -297,34 +387,28 @@ handle_mount :: proc(app: ^App) {
 
 @(private = "file")
 handle_unmount :: proc(app: ^App) {
-	row, ok := selected_row(app)
+	row, ok := refresh_selected_row(app)
 	if !ok {
 		return
 	}
 
-	nothing_to_do := total_mounted_or_unlocked(row.state) == 0
+	disk := app.disks[row.disk_index]
 	switch row.type {
 	case .Device:
-		disk := app.disks[row.disk_index]
-		if nothing_to_do {
-			message := fmt.tprintf("Device %s has no mounted partitions or unlocked containers.", disk.path)
-			set_status(app, .Success, message)
-			return
-		}
 		set_result_status(app, unmount_and_lock_disk(disk, busy_handler(app)))
 	case .Partition:
-		if nothing_to_do {
-			set_status(app, .Success, fmt.tprintf("Partition %s is not mounted or unlocked.", row.path))
+		if row.is_swap {
+			set_status(app, .Error, fmt.tprintf("Cannot unmount %s: swap partitions are protected.", row.path))
 			return
 		}
-		set_result_status(app, unmount_and_lock_partition(row.path, row.state, busy_handler(app)))
+		set_result_status(app, unmount_and_lock_partition(disk, row.path, row.state, busy_handler(app)))
 	}
 	refresh_disks(app, preserve_status = true)
 }
 
 @(private = "file")
 handle_power_off :: proc(app: ^App) {
-	row, ok := selected_row(app)
+	row, ok := refresh_selected_row(app)
 	if !ok {
 		return
 	}
@@ -536,6 +620,19 @@ draw :: proc(app: ^App) {
 
 // ---- Event loop ----
 
+// Keys that run an operation. Anything typed while it runs is thrown away.
+@(private = "file")
+is_operation_key :: proc(key: Key) -> bool {
+	if key.code != .Char {
+		return false
+	}
+	switch key.char {
+	case 'm', 'M', 'u', 'U', 'p', 'P':
+		return true
+	}
+	return false
+}
+
 // Returns false when the application should quit.
 @(private = "file")
 handle_key :: proc(app: ^App, key: Key) -> bool {
@@ -604,6 +701,11 @@ app_run :: proc(app: ^App) {
 		for key in keys {
 			if quit_requested() || !handle_key(app, key) {
 				return
+			}
+			if is_operation_key(key) {
+				// The user has not seen the result yet, so do not act on older keys
+				discard_input()
+				break
 			}
 		}
 		free_all(context.temp_allocator)

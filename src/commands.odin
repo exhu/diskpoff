@@ -140,7 +140,7 @@ fetch_disks :: proc(arena: ^virtual.Arena, busy: Busy = {}) -> (disks: []Disk_In
 		"lsblk",
 		"-J",
 		"-o",
-		"NAME,PATH,MODEL,SERIAL,HOTPLUG,RM,TYPE,MOUNTPOINTS,FSTYPE,UUID,SIZE,VENDOR,LABEL,REV",
+		"NAME,PATH,MODEL,SERIAL,HOTPLUG,RM,TRAN,TYPE,MOUNTPOINTS,FSTYPE,UUID,SIZE,VENDOR,LABEL,REV",
 	}
 
 	result := run_command(command, "Querying disks (lsblk)...", busy)
@@ -264,26 +264,77 @@ unmount_and_lock :: proc(state: Subtree_State, busy: Busy) -> Operation_Result {
 	return {success = true}
 }
 
-unmount_and_lock_partition :: proc(device_path: string, state: Subtree_State, busy: Busy = {}) -> Operation_Result {
-	if total_mounted_or_unlocked(state) == 0 {
-		return {true, fmt.tprintf("Partition %s is not mounted or unlocked.", device_path)}
+// The guard for internal and system disks. It is checked by every operation that
+// unmounts, locks or powers off, before any command runs.
+@(private = "file")
+check_protection :: proc(action: string, disk: Disk_Info) -> (refusal: Operation_Result, refused: bool) {
+	reason: string
+	switch disk.protection {
+	case .None:
+		return {}, false
+	case .Internal:
+		reason = "an internal disk"
+	case .System:
+		reason = "the system disk"
 	}
+	message := fmt.tprintf("Cannot %s %s: it is %s (protected).", action, disk.path, reason)
+	return {false, message}, true
+}
+
+// Whether there is anything that may be unmounted or locked. This is not the case if
+// all that is left is LUKS containers kept unlocked for active swap.
+has_work :: proc(state: Subtree_State) -> bool {
+	return len(state.mount_paths) > 0 || len(state.crypt_lock_paths) > 0
+}
+
+// `target` is a partition path or a disk path, `done` the message used without swap
+@(private = "file")
+unmount_target :: proc(target, done: string, state: Subtree_State, busy: Busy) -> Operation_Result {
+	swap := strings.join(state.swap_paths[:], ", ", context.temp_allocator)
+	if !has_work(state) {
+		if len(state.swap_paths) > 0 {
+			return {true, fmt.tprintf("Nothing to unmount on %s: active swap on %s is protected.", target, swap)}
+		}
+		return {true, fmt.tprintf("Nothing is mounted or unlocked on %s.", target)}
+	}
+
 	result := unmount_and_lock(state, busy)
 	if result.success {
-		result.message = fmt.tprintf("Successfully unmounted %s.", device_path)
+		if len(state.swap_paths) > 0 {
+			result.message = fmt.tprintf("Unmounted %s, but kept active swap on %s.", target, swap)
+		} else {
+			result.message = done
+		}
 	}
 	return result
+}
+
+unmount_and_lock_partition :: proc(
+	disk: Disk_Info,
+	device_path: string,
+	state: Subtree_State,
+	busy: Busy = {},
+) -> Operation_Result {
+	if refusal, refused := check_protection("unmount", disk); refused {
+		return refusal
+	}
+	done := fmt.tprintf("Successfully unmounted %s.", device_path)
+	return unmount_target(device_path, done, state, busy)
 }
 
 unmount_and_lock_disk :: proc(disk: Disk_Info, busy: Busy = {}) -> Operation_Result {
-	result := unmount_and_lock(disk.state, busy)
-	if result.success {
-		result.message = fmt.tprintf("Unmounted and locked all partitions on %s.", disk.path)
+	if refusal, refused := check_protection("unmount", disk); refused {
+		return refusal
 	}
-	return result
+	done := fmt.tprintf("Unmounted and locked all partitions on %s.", disk.path)
+	return unmount_target(disk.path, done, disk.state, busy)
 }
 
 power_off_disk :: proc(disk: Disk_Info, busy: Busy = {}) -> Operation_Result {
+	if refusal, refused := check_protection("power off", disk); refused {
+		return refusal
+	}
+
 	// Checked before touching anything, so that the disk is not left half torn down
 	if len(disk.swap_paths) > 0 {
 		list := strings.join(disk.swap_paths[:], ", ", context.temp_allocator)
@@ -291,8 +342,9 @@ power_off_disk :: proc(disk: Disk_Info, busy: Busy = {}) -> Operation_Result {
 		return {false, message}
 	}
 
-	// First unmount and lock if anything is mounted or unlocked
-	if total_mounted_or_unlocked(disk.state) > 0 {
+	// First unmount and lock if anything is mounted or unlocked. An idle disk goes
+	// straight to power-off.
+	if has_work(disk.state) {
 		result := unmount_and_lock_disk(disk, busy)
 		if !result.success {
 			return result
