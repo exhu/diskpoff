@@ -1,0 +1,611 @@
+// Application state, table layout, drawing and key handling.
+package main
+
+import "base:runtime"
+import "core:fmt"
+import "core:mem/virtual"
+import "core:slice"
+import "core:strings"
+import "core:terminal"
+import "core:terminal/ansi"
+import "core:unicode/utf8"
+
+@(private = "file")
+COLOR_NORMAL :: ansi.CSI + "0;37;44" + ansi.SGR // white on blue
+@(private = "file")
+COLOR_BRIGHT :: ansi.CSI + "0;1;97;44" + ansi.SGR // bright white on blue
+@(private = "file")
+COLOR_SELECTED :: ansi.CSI + "0;34;47" + ansi.SGR // blue on white
+@(private = "file")
+COLOR_STATUS :: ansi.CSI + "0;1;93;42" + ansi.SGR // yellow on green
+@(private = "file")
+COLOR_STATUS_ERROR :: ansi.CSI + "0;1;97;41" + ansi.SGR // white on red
+
+@(private = "file")
+TITLE :: " Removable Disks Manager (diskpoff-tui) "
+@(private = "file")
+HELP :: "[ J/K: Nav | Enter: Expand/Collapse | M: Mount | U: Unmount | P: Poweroff | R: Refresh | Q: Quit ] "
+
+// How often the event loop looks for signals that arrived outside of poll()
+@(private = "file")
+EVENT_TIMEOUT_MS :: 200
+
+Status_Type :: enum {
+	Pending,
+	Success,
+	Error,
+}
+
+Row_Type :: enum {
+	Device,
+	Partition,
+}
+
+Ui_Row :: struct {
+	type:       Row_Type,
+	disk_index: int,
+	path:       string, // node device path, e.g. /dev/sdb or /dev/sdb1
+	dev_col:    string,
+	name_col:   string,
+	serial_col: string,
+	mnt_col:    string,
+	state:      Subtree_State, // what is mounted or unlocked in this subtree
+}
+
+App :: struct {
+	// `disks` lives in disk_arenas[active_arena]; a refresh fills the other one
+	disk_arenas:    [2]virtual.Arena,
+	active_arena:   int,
+	disks:          []Disk_Info,
+	expanded:       map[string]bool, // owns its keys
+	rows_arena:     virtual.Arena,
+	rows:           [dynamic]Ui_Row,
+	selected:       int,
+	scroll_offset:  int,
+	status:         strings.Builder,
+	status_type:    Status_Type,
+	spinner_frame:  int,
+}
+
+app_destroy :: proc(app: ^App) {
+	for &arena in app.disk_arenas {
+		virtual.arena_destroy(&arena)
+	}
+	virtual.arena_destroy(&app.rows_arena)
+	for path in app.expanded {
+		delete(path)
+	}
+	delete(app.expanded)
+	strings.builder_destroy(&app.status)
+}
+
+@(private = "file")
+set_status :: proc(app: ^App, type: Status_Type, message: string) {
+	strings.builder_reset(&app.status)
+	strings.write_string(&app.status, message)
+	app.status_type = type
+}
+
+@(private = "file")
+set_result_status :: proc(app: ^App, result: Operation_Result) {
+	set_status(app, .Success if result.success else .Error, result.message)
+}
+
+@(private = "file")
+busy_handler :: proc(app: ^App) -> Busy {
+	on_busy :: proc(data: rawptr, description: string) {
+		app := (^App)(data)
+		// This runs many times during one event, so release the memory right away
+		runtime.DEFAULT_TEMP_ALLOCATOR_TEMP_GUARD()
+
+		SPINNER := [?]string{"|", "/", "-", "\\"}
+		app.spinner_frame = (app.spinner_frame + 1) % len(SPINNER)
+		set_status(app, .Pending, fmt.tprintf("[%s] %s", SPINNER[app.spinner_frame], description))
+
+		width, height := screen_size()
+		frame := strings.builder_make(context.temp_allocator)
+		draw_status_line(app, &frame, width, height)
+		terminal_write(strings.to_string(frame))
+	}
+	return {callback = on_busy, data = app}
+}
+
+// ---- Rows ----
+
+@(private = "file")
+partition_description :: proc(part: Partition_Info, allocator: runtime.Allocator) -> string {
+	context.allocator = allocator
+	switch {
+	case part.label != "":
+		switch {
+		case part.fstype != "" && part.size != "":
+			return fmt.aprintf("%s (%s, %s)", part.label, part.fstype, part.size)
+		case part.fstype != "" || part.size != "":
+			return fmt.aprintf("%s (%s%s)", part.label, part.fstype, part.size)
+		}
+		return part.label
+	case part.fstype != "" && part.size != "":
+		return fmt.aprintf("%s (%s)", part.fstype, part.size)
+	case part.fstype != "":
+		return part.fstype
+	case part.size != "":
+		return part.size
+	}
+	return "-"
+}
+
+@(private = "file")
+partition_mount_description :: proc(part: Partition_Info, allocator: runtime.Allocator) -> string {
+	switch {
+	case len(part.mountpoints) > 0:
+		return strings.join(part.mountpoints, ", ", allocator)
+	case part.type == "crypt" || (part.fstype == "crypto_LUKS" && len(part.children) > 0):
+		return "[unlocked]"
+	case part.fstype == "crypto_LUKS":
+		return "[locked]"
+	}
+	return "[unmounted]"
+}
+
+@(private = "file")
+append_partition_rows :: proc(app: ^App, parts: []Partition_Info, disk_index: int, prefix: string) {
+	allocator := virtual.arena_allocator(&app.rows_arena)
+	for part, i in parts {
+		is_last := i + 1 == len(parts)
+		branch := "└─ " if is_last else "├─ "
+		continuation := "   " if is_last else "│  "
+
+		append(&app.rows, Ui_Row {
+			type = .Partition,
+			disk_index = disk_index,
+			path = part.path,
+			dev_col = strings.concatenate({prefix, branch, part.path}, allocator),
+			name_col = strings.concatenate({" ", partition_description(part, allocator)}, allocator),
+			serial_col = " -",
+			mnt_col = strings.concatenate({" ", partition_mount_description(part, allocator)}, allocator),
+			state = part.state,
+		})
+
+		if len(part.children) > 0 {
+			child_prefix := strings.concatenate({prefix, continuation}, allocator)
+			append_partition_rows(app, part.children, disk_index, child_prefix)
+		}
+	}
+}
+
+@(private = "file")
+rebuild_rows :: proc(app: ^App) {
+	virtual.arena_free_all(&app.rows_arena)
+	allocator := virtual.arena_allocator(&app.rows_arena)
+	app.rows = make([dynamic]Ui_Row, allocator)
+
+	for disk, i in app.disks {
+		mnt_col := " 0"
+		if total := total_mounted_or_unlocked(disk.state); total > 0 {
+			mnt_col = fmt.aprintf(
+				" %d (%d mnt, %d crypt)",
+				total, disk.mounted_count, disk.crypt_unlocked_count,
+				allocator = allocator,
+			)
+		}
+
+		append(&app.rows, Ui_Row {
+			type = .Device,
+			disk_index = i,
+			path = disk.path,
+			dev_col = strings.concatenate({" ", disk.path}, allocator),
+			name_col = strings.concatenate({" ", disk.name}, allocator),
+			serial_col = strings.concatenate({" ", disk.serial}, allocator),
+			mnt_col = mnt_col,
+			state = disk.state,
+		})
+
+		if app.expanded[disk.path] {
+			append_partition_rows(app, disk.partitions, i, " ")
+		}
+	}
+
+	app.selected = clamp(app.selected, 0, max(0, len(app.rows) - 1))
+}
+
+// ---- Actions ----
+
+@(private = "file")
+refresh_disks :: proc(app: ^App, preserve_status := false) {
+	previous_message := strings.clone(strings.to_string(app.status), context.temp_allocator)
+	previous_type := app.status_type
+
+	next := 1 - app.active_arena
+	virtual.arena_free_all(&app.disk_arenas[next])
+	disks, error_message := fetch_disks(&app.disk_arenas[next], busy_handler(app))
+	if error_message != "" {
+		set_status(app, .Error, error_message)
+		return
+	}
+
+	// The rows still point into the old arena, so rebuild them before releasing it
+	old := app.active_arena
+	app.active_arena = next
+	app.disks = disks
+	rebuild_rows(app)
+	virtual.arena_free_all(&app.disk_arenas[old])
+
+	if preserve_status {
+		set_status(app, previous_type, previous_message)
+	} else {
+		plural := "" if len(disks) == 1 else "s"
+		set_status(app, .Success, fmt.tprintf("Disks refreshed (%d device%s found).", len(disks), plural))
+	}
+}
+
+@(private = "file")
+selected_row :: proc(app: ^App) -> (row: Ui_Row, ok: bool) {
+	if app.selected < 0 || app.selected >= len(app.rows) {
+		return {}, false
+	}
+	return app.rows[app.selected], true
+}
+
+@(private = "file")
+move_selection :: proc(app: ^App, delta: int) {
+	app.selected = clamp(app.selected + delta, 0, max(0, len(app.rows) - 1))
+}
+
+@(private = "file")
+handle_enter :: proc(app: ^App) {
+	row, ok := selected_row(app)
+	if !ok || row.type != .Device {
+		return
+	}
+
+	disk := app.disks[row.disk_index]
+	expand := !app.expanded[disk.path]
+	if disk.path in app.expanded {
+		app.expanded[disk.path] = expand
+	} else {
+		app.expanded[strings.clone(disk.path)] = expand
+	}
+	rebuild_rows(app)
+
+	if expand && len(disk.partitions) == 0 {
+		set_status(app, .Success, fmt.tprintf("Device %s expanded (no partitions).", disk.path))
+	} else {
+		state := "expanded" if expand else "collapsed"
+		set_status(app, .Success, fmt.tprintf("Device %s %s.", disk.path, state))
+	}
+}
+
+@(private = "file")
+handle_mount :: proc(app: ^App) {
+	row, ok := selected_row(app)
+	if !ok {
+		return
+	}
+
+	switch row.type {
+	case .Device:
+		set_result_status(app, mount_disk_partitions(app.disks[row.disk_index], busy_handler(app)))
+	case .Partition:
+		if slice.contains(row.state.mount_paths[:], row.path) {
+			set_status(app, .Success, fmt.tprintf("Partition %s is already mounted.", row.path))
+			return
+		}
+		set_result_status(app, mount_single_partition(row.path, busy_handler(app)))
+	}
+	refresh_disks(app, preserve_status = true)
+}
+
+@(private = "file")
+handle_unmount :: proc(app: ^App) {
+	row, ok := selected_row(app)
+	if !ok {
+		return
+	}
+
+	nothing_to_do := total_mounted_or_unlocked(row.state) == 0
+	switch row.type {
+	case .Device:
+		disk := app.disks[row.disk_index]
+		if nothing_to_do {
+			message := fmt.tprintf("Device %s has no mounted partitions or unlocked containers.", disk.path)
+			set_status(app, .Success, message)
+			return
+		}
+		set_result_status(app, unmount_and_lock_disk(disk, busy_handler(app)))
+	case .Partition:
+		if nothing_to_do {
+			set_status(app, .Success, fmt.tprintf("Partition %s is not mounted or unlocked.", row.path))
+			return
+		}
+		set_result_status(app, unmount_and_lock_partition(row.path, row.state, busy_handler(app)))
+	}
+	refresh_disks(app, preserve_status = true)
+}
+
+@(private = "file")
+handle_power_off :: proc(app: ^App) {
+	row, ok := selected_row(app)
+	if !ok {
+		return
+	}
+	// Powers off the parent disk even when a partition is selected
+	set_result_status(app, power_off_disk(app.disks[row.disk_index], busy_handler(app)))
+	refresh_disks(app, preserve_status = true)
+}
+
+// ---- Drawing ----
+
+Column_Layout :: struct {
+	dev, name, serial, mnt: int,
+}
+
+column_layout :: proc(total_width: int) -> Column_Layout {
+	dev := max(16, min(32, total_width * 25 / 100))
+	serial := max(12, min(20, total_width * 18 / 100))
+	mnt := max(18, min(35, total_width * 28 / 100))
+
+	// 3 separators + 2 border columns = 5 consumed width units
+	name := total_width - 2 - (dev + serial + mnt + 3)
+	if name < 12 {
+		name = 12
+		dev = max(10, total_width - 2 - (name + serial + mnt + 3))
+	}
+	return {dev, name, serial, mnt}
+}
+
+// Cuts `s` to at most `width` characters.
+@(private = "file")
+clip :: proc(s: string, width: int) -> string {
+	count := 0
+	for _, offset in s {
+		if count >= width {
+			return s[:offset]
+		}
+		count += 1
+	}
+	return s
+}
+
+// Makes `s` exactly `width` characters long, marking truncation with "...".
+truncate_or_pad :: proc(s: string, width: int, allocator := context.temp_allocator) -> string {
+	if width <= 0 {
+		return ""
+	}
+	length := utf8.rune_count_in_string(s)
+	if length > width {
+		if width > 3 {
+			return strings.concatenate({clip(s, width - 3), "..."}, allocator)
+		}
+		return clip(s, width)
+	}
+	b := strings.builder_make(allocator)
+	strings.write_string(&b, s)
+	write_repeated(&b, " ", width - length)
+	return strings.to_string(b)
+}
+
+@(private = "file")
+write_repeated :: proc(b: ^strings.Builder, s: string, count: int) {
+	for _ in 0 ..< count {
+		strings.write_string(b, s)
+	}
+}
+
+@(private = "file")
+move_to :: proc(b: ^strings.Builder, x, y: int) {
+	fmt.sbprintf(b, ansi.CSI + "%d;%d" + ansi.CUP, y + 1, x + 1)
+}
+
+@(private = "file")
+screen_size :: proc() -> (width, height: int) {
+	ok: bool
+	width, height, ok = terminal.get_terminal_size()
+	if !ok {
+		return 80, 24
+	}
+	return
+}
+
+@(private = "file")
+draw_status_line :: proc(app: ^App, frame: ^strings.Builder, width, height: int) {
+	if width <= 0 || height <= 0 {
+		return
+	}
+	move_to(frame, 0, height - 1)
+	strings.write_string(frame, COLOR_STATUS_ERROR if app.status_type == .Error else COLOR_STATUS)
+	message := strings.concatenate({" ", strings.to_string(app.status)}, context.temp_allocator)
+	strings.write_string(frame, truncate_or_pad(message, width))
+	strings.write_string(frame, COLOR_NORMAL)
+}
+
+// A horizontal line of the table, with `joint` at the column boundaries
+@(private = "file")
+draw_border :: proc(frame: ^strings.Builder, y, width: int, cols: Column_Layout, left, joint, right: string) {
+	inner := strings.builder_make(context.temp_allocator)
+	for column_width, i in ([?]int{cols.dev, cols.name, cols.serial, cols.mnt}) {
+		if i > 0 {
+			strings.write_string(&inner, joint)
+		}
+		write_repeated(&inner, BOX_H, column_width)
+	}
+
+	move_to(frame, 0, y)
+	strings.write_string(frame, left)
+	strings.write_string(frame, clip(strings.to_string(inner), width - 2))
+	move_to(frame, width - 1, y)
+	strings.write_string(frame, right)
+}
+
+@(private = "file")
+join_cells :: proc(cols: Column_Layout, dev, name, serial, mnt: string) -> string {
+	return strings.concatenate(
+		{
+			truncate_or_pad(dev, cols.dev), BOX_DIVIDER,
+			truncate_or_pad(name, cols.name), BOX_DIVIDER,
+			truncate_or_pad(serial, cols.serial), BOX_DIVIDER,
+			truncate_or_pad(mnt, cols.mnt),
+		},
+		context.temp_allocator,
+	)
+}
+
+// A line between the left and right borders, filled up to the frame width
+@(private = "file")
+draw_framed_line :: proc(frame: ^strings.Builder, y, width: int, text, color: string) {
+	move_to(frame, 0, y)
+	strings.write_string(frame, COLOR_NORMAL)
+	strings.write_string(frame, BOX_V)
+	strings.write_string(frame, color)
+	strings.write_string(frame, truncate_or_pad(text, width - 2))
+	strings.write_string(frame, COLOR_NORMAL)
+	move_to(frame, width - 1, y)
+	strings.write_string(frame, BOX_V)
+}
+
+@(private = "file")
+update_scroll_offset :: proc(app: ^App, view_height: int) {
+	if app.selected < app.scroll_offset {
+		app.scroll_offset = app.selected
+	} else if app.selected >= app.scroll_offset + view_height {
+		app.scroll_offset = app.selected - view_height + 1
+	}
+}
+
+@(private = "file")
+draw :: proc(app: ^App) {
+	width, height := screen_size()
+	frame := strings.builder_make(context.temp_allocator)
+	defer terminal_write(strings.to_string(frame))
+
+	strings.write_string(&frame, COLOR_NORMAL + ansi.CSI + "2" + ansi.ED)
+
+	if width < 20 || height < 6 {
+		move_to(&frame, 0, 0)
+		strings.write_string(&frame, "Window too small")
+		draw_status_line(app, &frame, width, height)
+		return
+	}
+
+	frame_top := 1
+	frame_bottom := height - 2
+	view_height := max(1, frame_bottom - frame_top + 1 - 4)
+	cols := column_layout(width)
+
+	update_scroll_offset(app, view_height)
+
+	// Title bar
+	spacing := max(0, width - len(TITLE) - len(HELP))
+	title := strings.concatenate(
+		{TITLE, truncate_or_pad("", spacing), HELP},
+		context.temp_allocator,
+	)
+	move_to(&frame, 0, 0)
+	strings.write_string(&frame, COLOR_BRIGHT)
+	strings.write_string(&frame, clip(title, width))
+	strings.write_string(&frame, COLOR_NORMAL)
+
+	// Table header
+	draw_border(&frame, frame_top, width, cols, BOX_TOP_LEFT, BOX_DIVIDER_T_DOWN, BOX_TOP_RIGHT)
+	header := join_cells(cols, " Device", " Model / Name", " Serial", " Mounted / Crypt")
+	draw_framed_line(&frame, frame_top + 1, width, clip(header, width - 2), COLOR_BRIGHT)
+	draw_border(&frame, frame_top + 2, width, cols, BOX_T_RIGHT, BOX_DIVIDER_CROSS, BOX_T_LEFT)
+
+	// Data rows
+	for line in 0 ..< view_height {
+		index := app.scroll_offset + line
+		text := ""
+		color := COLOR_NORMAL
+		switch {
+		case len(app.rows) == 0:
+			if line == 0 {
+				text = "  (No active disk devices found. Press R to refresh)"
+			}
+		case index < len(app.rows):
+			row := app.rows[index]
+			text = join_cells(cols, row.dev_col, row.name_col, row.serial_col, row.mnt_col)
+			if index == app.selected {
+				color = COLOR_SELECTED
+			}
+		}
+		draw_framed_line(&frame, frame_top + 3 + line, width, text, color)
+	}
+
+	draw_border(&frame, frame_bottom, width, cols, BOX_BOTTOM_LEFT, BOX_H, BOX_BOTTOM_RIGHT)
+	draw_status_line(app, &frame, width, height)
+}
+
+// ---- Event loop ----
+
+// Returns false when the application should quit.
+@(private = "file")
+handle_key :: proc(app: ^App, key: Key) -> bool {
+	_, height := screen_size()
+	page_step := max(1, height - 6)
+
+	switch key.code {
+	case .Escape:
+		return false
+	case .Down:
+		move_selection(app, 1)
+	case .Up:
+		move_selection(app, -1)
+	case .Page_Down:
+		move_selection(app, page_step)
+	case .Page_Up:
+		move_selection(app, -page_step)
+	case .Home:
+		move_selection(app, -len(app.rows))
+	case .End:
+		move_selection(app, len(app.rows))
+	case .Enter:
+		handle_enter(app)
+	case .Char:
+		switch key.char {
+		case 'q', 'Q':
+			return false
+		case 'j', 'J':
+			move_selection(app, 1)
+		case 'k', 'K':
+			move_selection(app, -1)
+		case 'm', 'M':
+			handle_mount(app)
+		case 'u', 'U':
+			handle_unmount(app)
+		case 'p', 'P':
+			handle_power_off(app)
+		case 'r', 'R':
+			refresh_disks(app)
+		case:
+			return true
+		}
+	case .Unknown:
+		return true
+	}
+
+	draw(app)
+	return true
+}
+
+app_run :: proc(app: ^App) {
+	set_status(app, .Success, "Ready.")
+	draw(app)
+	refresh_disks(app)
+	draw(app)
+
+	keys: [dynamic]Key
+	defer delete(keys)
+
+	for !quit_requested() {
+		clear(&keys)
+		read_keys(&keys, EVENT_TIMEOUT_MS) or_break
+		if take_resize() {
+			draw(app)
+		}
+		for key in keys {
+			if quit_requested() || !handle_key(app, key) {
+				return
+			}
+		}
+		free_all(context.temp_allocator)
+	}
+}

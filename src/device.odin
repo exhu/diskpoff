@@ -1,0 +1,291 @@
+// Device model: parsing of `lsblk -J` output and collection of mount/crypt state.
+package main
+
+import "core:encoding/json"
+import "core:fmt"
+import "core:slice"
+import "core:strings"
+import "core:unicode/utf8"
+
+SWAP_MOUNTPOINT :: "[SWAP]"
+
+// State of a block device node together with everything below it.
+Subtree_State :: struct {
+	mounted_count:        int, // mounted filesystems, swap excluded
+	crypt_unlocked_count: int, // unlocked LUKS containers
+	mount_paths:          [dynamic]string, // paths to unmount (depth-first: leaves first)
+	crypt_lock_paths:     [dynamic]string, // paths to lock
+	swap_paths:           [dynamic]string, // active swap devices
+}
+
+Partition_Info :: struct {
+	path:        string,
+	size:        string,
+	type:        string,
+	fstype:      string,
+	label:       string,
+	mountpoints: []string,
+	children:    []Partition_Info,
+	using state: Subtree_State,
+}
+
+Disk_Info :: struct {
+	path:        string, // e.g. /dev/sdb
+	name:        string, // e.g. Samsung T7 or sdb
+	serial:      string, // e.g. 25074E933396 or "-"
+	fstype:      string, // set when a filesystem sits directly on the disk
+	partitions:  []Partition_Info,
+	using state: Subtree_State,
+}
+
+Parsed_Node :: struct {
+	name, path, model, vendor, serial, size, type, fstype, label: string,
+	mountpoints:                                                 []string,
+	children:                                                    []Parsed_Node,
+}
+
+total_mounted_or_unlocked :: proc(state: Subtree_State) -> int {
+	return state.mounted_count + state.crypt_unlocked_count
+}
+
+// Replaces control characters, so that strings coming from outside (volume labels,
+// command output) cannot inject terminal escape sequences.
+sanitize :: proc(s: string, allocator := context.allocator) -> string {
+	b := strings.builder_make(0, len(s), allocator)
+	for r in s {
+		is_control := r < 0x20 || (r >= 0x7f && r <= 0x9f)
+		strings.write_rune(&b, ' ' if is_control else r)
+	}
+	return strings.to_string(b)
+}
+
+@(private = "file")
+clean_string :: proc(s: string) -> string {
+	return sanitize(strings.trim_space(s))
+}
+
+@(private = "file")
+json_string :: proc(obj: json.Object, key: string) -> string {
+	#partial switch v in obj[key] {
+	case json.String:
+		return clean_string(v)
+	case json.Integer:
+		return fmt.aprint(v)
+	case json.Boolean:
+		return "true" if v else "false"
+	}
+	return ""
+}
+
+@(private = "file")
+append_unique :: proc(list: ^[dynamic]string, value: string) {
+	if value != "" && !slice.contains(list[:], value) {
+		append(list, value)
+	}
+}
+
+@(private = "file")
+json_mountpoints :: proc(obj: json.Object) -> []string {
+	result: [dynamic]string
+
+	if list, ok := obj["mountpoints"].(json.Array); ok {
+		for value in list {
+			if s, is_string := value.(json.String); is_string {
+				append_unique(&result, clean_string(s))
+			}
+		}
+	}
+	if s, ok := obj["mountpoint"].(json.String); ok {
+		append_unique(&result, clean_string(s))
+	}
+	return result[:]
+}
+
+@(private = "file")
+parse_node :: proc(obj: json.Object) -> (node: Parsed_Node) {
+	node.name = json_string(obj, "name")
+	node.path = json_string(obj, "path")
+	if node.path == "" && node.name != "" {
+		node.path = strings.concatenate({"/dev/", node.name})
+	}
+	node.model = json_string(obj, "model")
+	node.vendor = json_string(obj, "vendor")
+	node.serial = json_string(obj, "serial")
+	node.size = json_string(obj, "size")
+	node.type = json_string(obj, "type")
+	node.fstype = json_string(obj, "fstype")
+	node.label = json_string(obj, "label")
+	node.mountpoints = json_mountpoints(obj)
+
+	if list, ok := obj["children"].(json.Array); ok {
+		children: [dynamic]Parsed_Node
+		for value in list {
+			if child, is_object := value.(json.Object); is_object {
+				append(&children, parse_node(child))
+			}
+		}
+		node.children = children[:]
+	}
+	return
+}
+
+@(private = "file")
+collect_state :: proc(node: Parsed_Node, state: ^Subtree_State) {
+	// Process children first (depth-first)
+	for child in node.children {
+		collect_state(child, state)
+	}
+
+	is_mounted, is_swap: bool
+	for mountpoint in node.mountpoints {
+		switch mountpoint {
+		case SWAP_MOUNTPOINT:
+			is_swap = true
+		case "null":
+		case:
+			is_mounted = true
+		}
+	}
+	if is_mounted {
+		state.mounted_count += 1
+		append_unique(&state.mount_paths, node.path)
+	}
+	if is_swap {
+		append_unique(&state.swap_paths, node.path)
+	}
+
+	// A LUKS container with children is unlocked
+	if node.fstype == "crypto_LUKS" && len(node.children) > 0 {
+		state.crypt_unlocked_count += 1
+		append_unique(&state.crypt_lock_paths, node.path)
+	}
+}
+
+@(private = "file")
+partitions_from_nodes :: proc(nodes: []Parsed_Node) -> []Partition_Info {
+	result := make([]Partition_Info, len(nodes))
+	for node, i in nodes {
+		part := &result[i]
+		part.path = node.path
+		part.size = node.size
+		part.type = node.type
+		part.fstype = node.fstype
+		part.label = node.label
+		part.mountpoints = node.mountpoints
+		collect_state(node, &part.state)
+		part.children = partitions_from_nodes(node.children)
+	}
+	return result
+}
+
+@(private = "file")
+disk_from_node :: proc(node: Parsed_Node) -> (disk: Disk_Info) {
+	disk.path = node.path
+	disk.serial = node.serial if node.serial != "" else "-"
+	disk.fstype = node.fstype
+
+	// Construct friendly name/model
+	switch {
+	case node.vendor != "" && node.model != "":
+		if strings.contains(node.model, node.vendor) {
+			disk.name = node.model
+		} else {
+			disk.name = strings.concatenate({node.vendor, " ", node.model})
+		}
+	case node.model != "":
+		disk.name = node.model
+	case node.vendor != "":
+		disk.name = node.vendor
+	case:
+		disk.name = node.name
+	}
+
+	collect_state(node, &disk.state)
+	disk.partitions = partitions_from_nodes(node.children)
+	return
+}
+
+// Parses the output of `lsblk -J`. Everything reachable from the result is allocated
+// with `allocator`, which is expected to be an arena: nothing is freed individually.
+// The intermediate JSON tree goes to the temporary allocator.
+parse_lsblk_json :: proc(text: string, allocator := context.allocator) -> (disks: []Disk_Info, ok: bool) {
+	if !utf8.valid_string(text) {
+		return nil, false
+	}
+	root_value, err := json.parse_string(text, parse_integers = true, allocator = context.temp_allocator)
+	if err != .None {
+		return nil, false
+	}
+	root := root_value.(json.Object) or_return
+	devices := root["blockdevices"].(json.Array) or_return
+
+	context.allocator = allocator
+	result: [dynamic]Disk_Info
+	for value in devices {
+		obj, is_object := value.(json.Object)
+		if !is_object {
+			continue
+		}
+		node := parse_node(obj)
+		if node.type == "disk" {
+			append(&result, disk_from_node(node))
+		}
+	}
+	return result[:], true
+}
+
+@(private = "file")
+is_swap_partition :: proc(part: Partition_Info) -> bool {
+	return part.fstype == "swap" || part.type == "swap" || slice.contains(part.mountpoints, SWAP_MOUNTPOINT)
+}
+
+@(private = "file")
+is_partition_mounted :: proc(part: Partition_Info) -> bool {
+	for mountpoint in part.mountpoints {
+		if mountpoint != "null" && mountpoint != SWAP_MOUNTPOINT {
+			return true
+		}
+	}
+	return false
+}
+
+@(private = "file")
+collect_mountable_from_tree :: proc(part: Partition_Info, candidates, already_mounted: ^[dynamic]string) {
+	if is_swap_partition(part) {
+		return
+	}
+
+	// With children (decrypted LUKS container or LVM volume), recurse into them
+	if len(part.children) > 0 {
+		for child in part.children {
+			collect_mountable_from_tree(child, candidates, already_mounted)
+		}
+		return
+	}
+
+	// Locked LUKS containers cannot be mounted without unlocking
+	if part.fstype == "crypto_LUKS" {
+		return
+	}
+
+	append_unique(already_mounted if is_partition_mounted(part) else candidates, part.path)
+}
+
+collect_mountable_for_disk :: proc(disk: Disk_Info, candidates, already_mounted: ^[dynamic]string) {
+	if len(disk.partitions) == 0 {
+		switch {
+		case disk.path == "":
+		case disk.mounted_count > 0:
+			append(already_mounted, disk.path)
+		case len(disk.swap_paths) > 0 || disk.fstype == "swap" || disk.fstype == "crypto_LUKS":
+		// Nothing that can be mounted directly on the disk
+		case:
+			append(candidates, disk.path)
+		}
+		return
+	}
+
+	for part in disk.partitions {
+		collect_mountable_from_tree(part, candidates, already_mounted)
+	}
+}

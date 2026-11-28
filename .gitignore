@@ -1,0 +1,69 @@
+# Odin default .gitignore
+
+# Compiled binaries and build output
+*.exe
+*.dll
+*.so
+*.dylib
+*.a
+*.lib
+*.o
+*.obj
+*.pdb
+*.ilk
+*.exp
+*.dSYM/
+*.out
+*.bin
+*.ll
+*.bc
+
+# Build directories
+bin/
+build/
+out/
+dist/
+
+# Debug and profiling output
+*.dbg
+*.log
+*.prof
+*.trace
+callgrind.out.*
+massif.out.*
+perf.data*
+
+# Odin / OLS language server local state
+.ols/
+ols.log
+
+# Editor and IDE
+.vscode/
+.idea/
+*.sublime-project
+*.sublime-workspace
+*.swp
+*.swo
+*~
+.vs/
+*.code-workspace
+
+# OS metadata
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# Environment and local secrets
+.env
+.env.*
+*.local
+
+# Temporary files
+*.tmp
+*.temp
+tmp/
+temp/
+
+# Binaries built into the project root (they have no extension on Linux)
+/diskpoff-tui
+/diskpoff-test

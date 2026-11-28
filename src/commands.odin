@@ -1,0 +1,307 @@
+// Running of lsblk/udisksctl and the disk operations built on top of them.
+package main
+
+import "core:fmt"
+import "core:mem/virtual"
+import "core:os"
+import "core:strings"
+import "core:sys/posix"
+import "core:time"
+
+BUSY_INTERVAL :: 60 * time.Millisecond
+
+Command_Result :: struct {
+	exit_code: int,
+	output:    string,
+	error:     string,
+}
+
+// Called periodically while a command runs.
+Busy :: struct {
+	callback: proc(data: rawptr, description: string),
+	data:     rawptr,
+}
+
+Operation_Result :: struct {
+	success: bool,
+	message: string,
+}
+
+@(private = "file")
+command_failure :: proc(message: string) -> Command_Result {
+	return {exit_code = -1, error = message}
+}
+
+// Runs a command, capturing stdout and stderr while it runs so that it never blocks
+// on a full pipe. A pending quit request kills the command.
+// The results are allocated with the temporary allocator.
+run_command :: proc(command: []string, description: string, busy: Busy = {}) -> Command_Result {
+	if quit_requested() {
+		return command_failure("interrupted")
+	}
+
+	stdout_r, stdout_w, stdout_err := os.pipe()
+	if stdout_err != nil {
+		return command_failure(os.error_string(stdout_err))
+	}
+	defer os.close(stdout_r)
+
+	stderr_r, stderr_w, stderr_err := os.pipe()
+	if stderr_err != nil {
+		os.close(stdout_w)
+		return command_failure(os.error_string(stderr_err))
+	}
+	defer os.close(stderr_r)
+
+	process, start_err := os.process_start({command = command, stdout = stdout_w, stderr = stderr_w})
+	// Our copies of the write ends must be closed for the read ends to reach EOF
+	os.close(stdout_w)
+	os.close(stderr_w)
+	if start_err != nil {
+		return command_failure(fmt.tprintf("cannot run %s: %s", command[0], os.error_string(start_err)))
+	}
+
+	files := [2]^os.File{stdout_r, stderr_r}
+	buffers: [2][dynamic]byte
+	for &buffer in buffers {
+		buffer.allocator = context.temp_allocator
+	}
+
+	fds: [2]posix.pollfd
+	for file, i in files {
+		fds[i] = {fd = posix.FD(os.fd(file)), events = {.IN}}
+	}
+
+	open_count := len(fds)
+	last_tick: time.Tick
+	interrupted := false
+	chunk: [4096]byte = ---
+
+	for open_count > 0 {
+		if quit_requested() {
+			interrupted = true
+			_ = os.process_kill(process)
+			break
+		}
+
+		if busy.callback != nil && time.tick_since(last_tick) >= BUSY_INTERVAL {
+			busy.callback(busy.data, description)
+			last_tick = time.tick_now()
+		}
+
+		timeout_ms := i32(time.duration_milliseconds(BUSY_INTERVAL))
+		if posix.poll(raw_data(fds[:]), len(fds), timeout_ms) <= 0 {
+			continue // timeout, or interrupted by a signal
+		}
+
+		for &p, i in fds {
+			if p.fd < 0 || p.revents == {} {
+				continue
+			}
+			n, read_err := os.read(files[i], chunk[:])
+			if n > 0 {
+				append(&buffers[i], ..chunk[:n])
+			}
+			if n <= 0 || read_err != nil {
+				p.fd = -1 // poll ignores negative descriptors
+				open_count -= 1
+			}
+		}
+	}
+
+	state, wait_err := os.process_wait(process)
+	switch {
+	case interrupted:
+		return command_failure("interrupted")
+	case wait_err != nil:
+		return command_failure(os.error_string(wait_err))
+	}
+
+	exit_code := state.exit_code
+	if !state.success && exit_code == 0 {
+		exit_code = -1
+	}
+	return {
+		exit_code = exit_code,
+		output = strings.trim_space(string(buffers[0][:])),
+		error = strings.trim_space(string(buffers[1][:])),
+	}
+}
+
+@(private = "file")
+command_error_text :: proc(result: Command_Result) -> string {
+	return result.error if result.error != "" else result.output
+}
+
+// Queries the disks. On success the result is allocated in `arena`.
+// A non-empty `error_message` means failure.
+fetch_disks :: proc(arena: ^virtual.Arena, busy: Busy = {}) -> (disks: []Disk_Info, error_message: string) {
+	command := []string {
+		"lsblk",
+		"-J",
+		"-o",
+		"NAME,PATH,MODEL,SERIAL,HOTPLUG,RM,TYPE,MOUNTPOINTS,FSTYPE,UUID,SIZE,VENDOR,LABEL,REV",
+	}
+
+	result := run_command(command, "Querying disks (lsblk)...", busy)
+	if result.exit_code != 0 {
+		text := sanitize(command_error_text(result), context.temp_allocator)
+		return nil, fmt.tprintf("lsblk error: %s", text)
+	}
+
+	ok: bool
+	disks, ok = parse_lsblk_json(result.output, virtual.arena_allocator(arena))
+	if !ok {
+		return nil, "lsblk error: cannot parse its JSON output"
+	}
+	return disks, ""
+}
+
+@(private = "file")
+udisksctl :: proc(action, device_path, gerund: string, busy: Busy) -> Command_Result {
+	command := []string{"udisksctl", action, "-b", device_path, "--no-user-interaction"}
+	return run_command(command, fmt.tprintf("%s %s...", gerund, device_path), busy)
+}
+
+@(private = "file")
+mount_device :: proc(device_path: string, busy: Busy) -> Command_Result {
+	return udisksctl("mount", device_path, "Mounting", busy)
+}
+
+@(private = "file")
+unmount_device :: proc(device_path: string, busy: Busy) -> Command_Result {
+	return udisksctl("unmount", device_path, "Unmounting", busy)
+}
+
+@(private = "file")
+lock_device :: proc(device_path: string, busy: Busy) -> Command_Result {
+	return udisksctl("lock", device_path, "Locking", busy)
+}
+
+@(private = "file")
+power_off_device :: proc(device_path: string, busy: Busy) -> Command_Result {
+	return udisksctl("power-off", device_path, "Powering off", busy)
+}
+
+// Builds a failure message, dropping the redundant "Error ...: " prefix of udisksctl.
+format_operation_error :: proc(action, device_path, raw_error: string) -> string {
+	err := strings.trim_space(raw_error)
+	if err == "" {
+		return fmt.tprintf("Failed to %s %s.", action, device_path)
+	}
+
+	prefixes := [?]string {
+		fmt.tprintf("Error %sing %s: ", action, device_path),
+		fmt.tprintf("Error %s %s: ", action, device_path),
+		fmt.tprintf("Error %sing: ", action),
+		fmt.tprintf("Error %s: ", action),
+		"Error: ",
+	}
+	for prefix in prefixes {
+		if strings.has_prefix(err, prefix) {
+			err = strings.trim_space(err[len(prefix):])
+			break
+		}
+	}
+
+	return fmt.tprintf("Failed to %s %s: %s", action, device_path, sanitize(err, context.temp_allocator))
+}
+
+@(private = "file")
+operation_failure :: proc(action, device_path: string, result: Command_Result) -> Operation_Result {
+	return {false, format_operation_error(action, device_path, command_error_text(result))}
+}
+
+mount_single_partition :: proc(device_path: string, busy: Busy = {}) -> Operation_Result {
+	result := mount_device(device_path, busy)
+	if result.exit_code != 0 {
+		return operation_failure("mount", device_path, result)
+	}
+	if result.output != "" {
+		return {true, sanitize(result.output, context.temp_allocator)}
+	}
+	return {true, fmt.tprintf("Successfully mounted %s.", device_path)}
+}
+
+mount_disk_partitions :: proc(disk: Disk_Info, busy: Busy = {}) -> Operation_Result {
+	candidates := make([dynamic]string, context.temp_allocator)
+	already_mounted := make([dynamic]string, context.temp_allocator)
+	collect_mountable_for_disk(disk, &candidates, &already_mounted)
+
+	if len(candidates) == 0 {
+		if len(already_mounted) > 0 {
+			return {true, fmt.tprintf("All partitions on %s are already mounted.", disk.path)}
+		}
+		return {true, fmt.tprintf("No mountable partitions found on %s.", disk.path)}
+	}
+
+	for device_path in candidates {
+		result := mount_device(device_path, busy)
+		if result.exit_code != 0 {
+			return operation_failure("mount", device_path, result)
+		}
+	}
+
+	list := strings.join(candidates[:], ", ", context.temp_allocator)
+	return {true, fmt.tprintf("Successfully mounted %s.", list)}
+}
+
+// Unmounts (leaves first) and then locks. Stops at the first failure.
+@(private = "file")
+unmount_and_lock :: proc(state: Subtree_State, busy: Busy) -> Operation_Result {
+	for path in state.mount_paths {
+		result := unmount_device(path, busy)
+		if result.exit_code != 0 {
+			return operation_failure("unmount", path, result)
+		}
+	}
+	for path in state.crypt_lock_paths {
+		result := lock_device(path, busy)
+		if result.exit_code != 0 {
+			return operation_failure("lock", path, result)
+		}
+	}
+	return {success = true}
+}
+
+unmount_and_lock_partition :: proc(device_path: string, state: Subtree_State, busy: Busy = {}) -> Operation_Result {
+	if total_mounted_or_unlocked(state) == 0 {
+		return {true, fmt.tprintf("Partition %s is not mounted or unlocked.", device_path)}
+	}
+	result := unmount_and_lock(state, busy)
+	if result.success {
+		result.message = fmt.tprintf("Successfully unmounted %s.", device_path)
+	}
+	return result
+}
+
+unmount_and_lock_disk :: proc(disk: Disk_Info, busy: Busy = {}) -> Operation_Result {
+	result := unmount_and_lock(disk.state, busy)
+	if result.success {
+		result.message = fmt.tprintf("Unmounted and locked all partitions on %s.", disk.path)
+	}
+	return result
+}
+
+power_off_disk :: proc(disk: Disk_Info, busy: Busy = {}) -> Operation_Result {
+	// Checked before touching anything, so that the disk is not left half torn down
+	if len(disk.swap_paths) > 0 {
+		list := strings.join(disk.swap_paths[:], ", ", context.temp_allocator)
+		message := fmt.tprintf("Cannot power off %s: swap is active on %s (run swapoff first).", disk.path, list)
+		return {false, message}
+	}
+
+	// First unmount and lock if anything is mounted or unlocked
+	if total_mounted_or_unlocked(disk.state) > 0 {
+		result := unmount_and_lock_disk(disk, busy)
+		if !result.success {
+			return result
+		}
+	}
+
+	result := power_off_device(disk.path, busy)
+	if result.exit_code != 0 {
+		return operation_failure("power off", disk.path, result)
+	}
+	return {true, fmt.tprintf("Successfully powered off %s.", disk.path)}
+}
