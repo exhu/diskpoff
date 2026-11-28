@@ -45,7 +45,7 @@ To run the tests:
 odin test src -out:build/diskpoff-test
 ```
 
-## Differences from the D version
+## Initial differences from the D version (not updated as more features and fixes are added)
 
 - Active swap no longer counts as mounted, so it is never passed to `udisksctl unmount`.
 - `P` on a disk with active swap shows an error before anything is unmounted.
@@ -61,4 +61,4 @@ not fully protected from `U` and `P`.
 
 ## License
 
-MIT
+GPLv3
