@@ -3,6 +3,7 @@ package main
 
 import "base:runtime"
 import "core:fmt"
+import "core:mem"
 import "core:mem/virtual"
 import "core:slice"
 import "core:strings"
@@ -41,6 +42,26 @@ Row_Type :: enum {
 	Partition,
 }
 
+PASSPHRASE_CAPACITY :: 512
+
+// A fixed buffer, so that growing it cannot leave copies of the passphrase behind
+Passphrase :: struct {
+	bytes:  [PASSPHRASE_CAPACITY]byte,
+	length: int,
+}
+
+// Asking for the passphrases of one or more locked LUKS containers of a disk
+Unlock_Prompt :: struct {
+	active:      bool,
+	// The disk as it was when M was pressed. All strings are owned.
+	disk_path:   string,
+	disk_name:   string,
+	serial:      string,
+	queue:       [dynamic]string, // containers still to ask for, the current one first
+	mount_after: bool, // M on a disk row also mounts what was unlocked
+	passphrase:  Passphrase,
+}
+
 Ui_Row :: struct {
 	type:       Row_Type,
 	disk_index: int,
@@ -68,9 +89,11 @@ App :: struct {
 	status:         strings.Builder,
 	status_type:    Status_Type,
 	spinner_frame:  int,
+	prompt:         Unlock_Prompt,
 }
 
 app_destroy :: proc(app: ^App) {
+	close_prompt(app)
 	for &arena in app.disk_arenas {
 		virtual.arena_destroy(&arena)
 	}
@@ -174,7 +197,7 @@ append_partition_rows :: proc(app: ^App, parts: []Partition_Info, disk_index: in
 			path = part.path,
 			disk_path = app.disks[disk_index].path,
 			is_swap = is_swap_partition(part),
-			is_locked = part.fstype == "crypto_LUKS" && len(part.children) == 0,
+			is_locked = is_locked_luks(part),
 			dev_col = strings.concatenate({prefix, branch, part.path}, allocator),
 			name_col = strings.concatenate({" ", partition_description(part, allocator)}, allocator),
 			serial_col = " -",
@@ -358,6 +381,202 @@ refresh_selected_row :: proc(app: ^App) -> (row: Ui_Row, ok: bool) {
 	return {}, false
 }
 
+// Edits the passphrase according to a typed key
+passphrase_edit :: proc(passphrase: ^Passphrase, char: rune) {
+	switch char {
+	case 0x08, 0x7f: // Backspace removes a whole character
+		if passphrase.length > 0 {
+			_, size := utf8.decode_last_rune(passphrase.bytes[:passphrase.length])
+			passphrase.length -= size
+			mem.zero_explicit(&passphrase.bytes[passphrase.length], size)
+		}
+	case 0x15: // Ctrl+U
+		passphrase_wipe(passphrase)
+	case:
+		if char < 0x20 || (char >= 0x80 && char <= 0x9f) {
+			return
+		}
+		encoded, size := utf8.encode_rune(char)
+		if passphrase.length + size <= len(passphrase.bytes) {
+			copy(passphrase.bytes[passphrase.length:], encoded[:size])
+			passphrase.length += size
+		}
+		mem.zero_explicit(&encoded, len(encoded))
+	}
+}
+
+passphrase_wipe :: proc(passphrase: ^Passphrase) {
+	mem.zero_explicit(passphrase, size_of(Passphrase))
+}
+
+@(private = "file")
+close_prompt :: proc(app: ^App) {
+	prompt := &app.prompt
+	passphrase_wipe(&prompt.passphrase)
+	delete(prompt.disk_path)
+	delete(prompt.disk_name)
+	delete(prompt.serial)
+	for path in prompt.queue {
+		delete(path)
+	}
+	delete(prompt.queue)
+	prompt^ = {}
+}
+
+@(private = "file")
+open_prompt :: proc(app: ^App, disk: Disk_Info, containers: []string, mount_after: bool) {
+	close_prompt(app)
+	prompt := &app.prompt
+	prompt.active = true
+	prompt.disk_path = strings.clone(disk.path)
+	prompt.disk_name = strings.clone(disk.name)
+	prompt.serial = strings.clone(disk.serial)
+	prompt.mount_after = mount_after
+	for path in containers {
+		append(&prompt.queue, strings.clone(path))
+	}
+}
+
+// The disk the prompt was opened for, unless it is gone or another one took its path
+@(private = "file")
+prompt_disk :: proc(app: ^App) -> (disk: Disk_Info, ok: bool) {
+	for candidate in app.disks {
+		if candidate.path == app.prompt.disk_path {
+			same := candidate.name == app.prompt.disk_name && candidate.serial == app.prompt.serial
+			return candidate, same
+		}
+	}
+	return {}, false
+}
+
+// Whether `path` is still a locked container of this disk
+@(private = "file")
+is_still_locked :: proc(disk: Disk_Info, path: string) -> bool {
+	locked := make([dynamic]string, context.temp_allocator)
+	collect_locked_for_disk(disk, &locked)
+	return slice.contains(locked[:], path)
+}
+
+// Goes on to the next container, or closes the prompt
+@(private = "file")
+advance_prompt :: proc(app: ^App) {
+	prompt := &app.prompt
+	passphrase_wipe(&prompt.passphrase)
+	delete(prompt.queue[0])
+	ordered_remove(&prompt.queue, 0)
+
+	// Containers that were meanwhile unlocked or removed are dropped
+	if disk, ok := prompt_disk(app); ok {
+		for len(prompt.queue) > 0 && !is_still_locked(disk, prompt.queue[0]) {
+			delete(prompt.queue[0])
+			ordered_remove(&prompt.queue, 0)
+		}
+	}
+
+	if len(prompt.queue) == 0 {
+		close_prompt(app)
+	} else {
+		prompt.active = true
+	}
+}
+
+// Unlocks the current container, and mounts its content after M on a disk row
+@(private = "file")
+unlock_current :: proc(app: ^App) -> (ok: bool) {
+	path := strings.clone(app.prompt.queue[0], context.temp_allocator)
+	gone := fmt.tprintf("%s has changed or is gone, nothing was done.", path)
+
+	refresh_disks(app) or_return
+	disk, same := prompt_disk(app)
+	if !same || !is_still_locked(disk, path) {
+		set_status(app, .Error, gone)
+		return false
+	}
+
+	passphrase := &app.prompt.passphrase
+	result := unlock_device(path, passphrase.bytes[:passphrase.length], busy_handler(app))
+	passphrase_wipe(passphrase)
+	set_result_status(app, result)
+	refresh_disks(app, preserve_status = true) or_return
+	if !result.success || !app.prompt.mount_after {
+		return result.success
+	}
+
+	fresh, still_there := prompt_disk(app)
+	if !still_there {
+		set_status(app, .Error, fmt.tprintf("%s has changed or is gone, nothing was mounted.", path))
+		return false
+	}
+
+	// A container directly on a disk has no partition entry, but its content does
+	mounted: Operation_Result
+	if fresh.path == path {
+		mounted = mount_disk_partitions(fresh, busy_handler(app))
+	} else {
+		part := find_partition(fresh.partitions, path) or_return
+		mounted = mount_partition_tree(part, busy_handler(app))
+	}
+	set_result_status(app, mounted)
+	refresh_disks(app, preserve_status = true) or_return
+	return mounted.success
+}
+
+// Any failure ends the prompt
+@(private = "file")
+submit_passphrase :: proc(app: ^App) {
+	// The status line shows the running command in the meantime
+	app.prompt.active = false
+	if unlock_current(app) {
+		advance_prompt(app)
+	} else {
+		close_prompt(app)
+	}
+}
+
+// Returns true if an operation ran
+@(private = "file")
+handle_prompt_key :: proc(app: ^App, key: Key) -> bool {
+	#partial switch key.code {
+	case .Escape:
+		set_status(app, .Success, fmt.tprintf("Skipped unlocking %s.", app.prompt.queue[0]))
+		advance_prompt(app)
+	case .Enter:
+		if app.prompt.passphrase.length > 0 {
+			submit_passphrase(app)
+			return true
+		}
+	case .Char:
+		passphrase_edit(&app.prompt.passphrase, key.char)
+	}
+	return false
+}
+
+// M on a disk row: mounts what it can, then asks for the locked containers
+@(private = "file")
+handle_mount_disk :: proc(app: ^App, disk: Disk_Info) {
+	// The refresh releases `disk`
+	path := strings.clone(disk.path, context.temp_allocator)
+	name := strings.clone(disk.name, context.temp_allocator)
+	serial := strings.clone(disk.serial, context.temp_allocator)
+
+	result := mount_disk_partitions(disk, busy_handler(app))
+	set_result_status(app, result)
+	if !refresh_disks(app, preserve_status = true) || !result.success {
+		return
+	}
+
+	for fresh in app.disks {
+		if fresh.path == path && fresh.name == name && fresh.serial == serial {
+			locked := make([dynamic]string, context.temp_allocator)
+			collect_locked_for_disk(fresh, &locked)
+			if len(locked) > 0 {
+				open_prompt(app, fresh, locked[:], mount_after = true)
+			}
+			return
+		}
+	}
+}
+
 @(private = "file")
 handle_mount :: proc(app: ^App) {
 	row, ok := refresh_selected_row(app)
@@ -365,22 +584,29 @@ handle_mount :: proc(app: ^App) {
 		return
 	}
 
+	disk := app.disks[row.disk_index]
 	switch row.type {
 	case .Device:
-		set_result_status(app, mount_disk_partitions(app.disks[row.disk_index], busy_handler(app)))
+		handle_mount_disk(app, disk)
+		return
 	case .Partition:
+		part, found := find_partition(disk.partitions, row.path)
 		switch {
 		case row.is_swap:
 			set_status(app, .Error, fmt.tprintf("Cannot mount %s: it is a swap partition.", row.path))
 			return
 		case row.is_locked:
-			set_status(app, .Error, fmt.tprintf("Cannot mount %s: unlock the LUKS container first.", row.path))
+			open_prompt(app, disk, {row.path}, mount_after = false)
 			return
+		case found && len(part.children) > 0:
+			// An unlocked LUKS container or an LVM volume: mount what is below it
+			set_result_status(app, mount_partition_tree(part, busy_handler(app)))
 		case slice.contains(row.state.mount_paths[:], row.path):
 			set_status(app, .Success, fmt.tprintf("Partition %s is already mounted.", row.path))
 			return
+		case:
+			set_result_status(app, mount_single_partition(row.path, busy_handler(app)))
 		}
-		set_result_status(app, mount_single_partition(row.path, busy_handler(app)))
 	}
 	refresh_disks(app, preserve_status = true)
 }
@@ -496,8 +722,22 @@ draw_status_line :: proc(app: ^App, frame: ^strings.Builder, width, height: int)
 		return
 	}
 	move_to(frame, 0, height - 1)
-	strings.write_string(frame, COLOR_STATUS_ERROR if app.status_type == .Error else COLOR_STATUS)
-	message := strings.concatenate({" ", strings.to_string(app.status)}, context.temp_allocator)
+	message: string
+	if app.prompt.active {
+		// The hint comes first, so that a long passphrase cannot push it off the line
+		passphrase := &app.prompt.passphrase
+		count := utf8.rune_count(passphrase.bytes[:passphrase.length])
+		mask := strings.repeat("*", count, context.temp_allocator)
+		escape := "Skip" if len(app.prompt.queue) > 1 else "Cancel"
+		message = fmt.tprintf(
+			" [Enter: Unlock | Esc: %s] Passphrase for %s: %s",
+			escape, app.prompt.queue[0], mask,
+		)
+		strings.write_string(frame, COLOR_STATUS)
+	} else {
+		message = strings.concatenate({" ", strings.to_string(app.status)}, context.temp_allocator)
+		strings.write_string(frame, COLOR_STATUS_ERROR if app.status_type == .Error else COLOR_STATUS)
+	}
 	strings.write_string(frame, truncate_or_pad(message, width))
 	strings.write_string(frame, COLOR_NORMAL)
 }
@@ -633,15 +873,22 @@ is_operation_key :: proc(key: Key) -> bool {
 	return false
 }
 
-// Returns false when the application should quit.
+// Returns false in `keep_running` when the application should quit. `ran_operation`
+// means that keys typed in the meantime must be thrown away.
 @(private = "file")
-handle_key :: proc(app: ^App, key: Key) -> bool {
+handle_key :: proc(app: ^App, key: Key) -> (keep_running, ran_operation: bool) {
+	if app.prompt.active {
+		ran_operation = handle_prompt_key(app, key)
+		draw(app)
+		return true, ran_operation
+	}
+
 	_, height := screen_size()
 	page_step := max(1, height - 6)
 
 	switch key.code {
 	case .Escape:
-		return false
+		return false, false
 	case .Down:
 		move_selection(app, 1)
 	case .Up:
@@ -659,7 +906,7 @@ handle_key :: proc(app: ^App, key: Key) -> bool {
 	case .Char:
 		switch key.char {
 		case 'q', 'Q':
-			return false
+			return false, false
 		case 'j', 'J':
 			move_selection(app, 1)
 		case 'k', 'K':
@@ -673,14 +920,14 @@ handle_key :: proc(app: ^App, key: Key) -> bool {
 		case 'r', 'R':
 			refresh_disks(app)
 		case:
-			return true
+			return true, false
 		}
 	case .Unknown:
-		return true
+		return true, false
 	}
 
 	draw(app)
-	return true
+	return true, is_operation_key(key)
 }
 
 app_run :: proc(app: ^App) {
@@ -699,10 +946,14 @@ app_run :: proc(app: ^App) {
 			draw(app)
 		}
 		for key in keys {
-			if quit_requested() || !handle_key(app, key) {
+			if quit_requested() {
 				return
 			}
-			if is_operation_key(key) {
+			keep_running, ran_operation := handle_key(app, key)
+			if !keep_running {
+				return
+			}
+			if ran_operation {
 				// The user has not seen the result yet, so do not act on older keys
 				discard_input()
 				break

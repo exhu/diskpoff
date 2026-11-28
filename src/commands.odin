@@ -33,9 +33,15 @@ command_failure :: proc(message: string) -> Command_Result {
 }
 
 // Runs a command, capturing stdout and stderr while it runs so that it never blocks
-// on a full pipe. A pending quit request kills the command.
+// on a full pipe. A pending quit request kills the command. `input`, if given, becomes
+// the command's stdin. It must fit into a pipe buffer.
 // The results are allocated with the temporary allocator.
-run_command :: proc(command: []string, description: string, busy: Busy = {}) -> Command_Result {
+run_command :: proc(
+	command: []string,
+	description: string,
+	busy: Busy = {},
+	input: []byte = nil,
+) -> Command_Result {
 	if quit_requested() {
 		return command_failure("interrupted")
 	}
@@ -53,7 +59,33 @@ run_command :: proc(command: []string, description: string, busy: Busy = {}) -> 
 	}
 	defer os.close(stderr_r)
 
-	process, start_err := os.process_start({command = command, stdout = stdout_w, stderr = stderr_w})
+	stdin_r: ^os.File
+	if input != nil {
+		r, w, pipe_err := os.pipe()
+		if pipe_err != nil {
+			os.close(stdout_w)
+			os.close(stderr_w)
+			return command_failure(os.error_string(pipe_err))
+		}
+		// Written and closed before the start: the child gets EOF, and cannot inherit
+		// the write end
+		_, write_err := os.write(w, input)
+		os.close(w)
+		if write_err != nil {
+			os.close(r)
+			os.close(stdout_w)
+			os.close(stderr_w)
+			return command_failure(os.error_string(write_err))
+		}
+		stdin_r = r
+	}
+
+	process, start_err := os.process_start(
+		{command = command, stdin = stdin_r, stdout = stdout_w, stderr = stderr_w},
+	)
+	if stdin_r != nil {
+		os.close(stdin_r)
+	}
 	// Our copies of the write ends must be closed for the read ends to reach EOF
 	os.close(stdout_w)
 	os.close(stderr_w)
@@ -208,6 +240,24 @@ power_off_device :: proc(device_path: string, busy: Busy) -> Command_Result {
 	return udisksctl("power-off", device_path, "Powering off", busy)
 }
 
+// The passphrase goes through a pipe, so that it never appears in the arguments or in
+// a file. It is taken as it is, so it must not end in a newline.
+unlock_device :: proc(device_path: string, passphrase: []byte, busy: Busy = {}) -> Operation_Result {
+	command := []string {
+		"udisksctl", "unlock", "-b", device_path,
+		"--key-file", "/dev/stdin", "--no-user-interaction",
+	}
+	description := fmt.tprintf("Unlocking %s...", device_path)
+	result := run_command(command, description, busy, passphrase)
+	if result.exit_code != 0 {
+		return operation_failure("unlock", device_path, result)
+	}
+	if result.output != "" {
+		return {true, sanitize(result.output, context.temp_allocator)}
+	}
+	return {true, fmt.tprintf("Successfully unlocked %s.", device_path)}
+}
+
 // Builds a failure message, dropping the redundant "Error ...: " prefix of udisksctl.
 format_operation_error :: proc(action, device_path, raw_error: string) -> string {
 	err := strings.trim_space(raw_error)
@@ -222,10 +272,21 @@ format_operation_error :: proc(action, device_path, raw_error: string) -> string
 		fmt.tprintf("Error %s: ", action),
 		"Error: ",
 	}
-	for prefix in prefixes {
-		if strings.has_prefix(err, prefix) {
-			err = strings.trim_space(err[len(prefix):])
-			break
+	strip_prefix :: proc(text: string, prefixes: []string) -> string {
+		for prefix in prefixes {
+			if strings.has_prefix(text, prefix) {
+				return strings.trim_space(text[len(prefix):])
+			}
+		}
+		return text
+	}
+	err = strip_prefix(err, prefixes[:])
+
+	// An error from the daemon has the D-Bus error name, and then repeats the prefix.
+	// Both would push the reason off the status line.
+	if strings.has_prefix(err, "GDBus.Error:") {
+		if end := strings.index(err, ": "); end >= 0 {
+			err = strip_prefix(err[end + 2:], prefixes[:])
 		}
 	}
 
@@ -252,12 +313,30 @@ mount_disk_partitions :: proc(disk: Disk_Info, busy: Busy = {}) -> Operation_Res
 	candidates := make([dynamic]string, context.temp_allocator)
 	already_mounted := make([dynamic]string, context.temp_allocator)
 	collect_mountable_for_disk(disk, &candidates, &already_mounted)
+	return mount_candidates(disk.path, candidates[:], len(already_mounted) > 0, busy)
+}
 
+// Mounts everything that can be mounted on a partition and below it
+mount_partition_tree :: proc(part: Partition_Info, busy: Busy = {}) -> Operation_Result {
+	candidates := make([dynamic]string, context.temp_allocator)
+	already_mounted := make([dynamic]string, context.temp_allocator)
+	collect_mountable_from_tree(part, &candidates, &already_mounted)
+	return mount_candidates(part.path, candidates[:], len(already_mounted) > 0, busy)
+}
+
+// `target` is a partition path or a disk path
+@(private = "file")
+mount_candidates :: proc(
+	target: string,
+	candidates: []string,
+	any_mounted: bool,
+	busy: Busy,
+) -> Operation_Result {
 	if len(candidates) == 0 {
-		if len(already_mounted) > 0 {
-			return {true, fmt.tprintf("All partitions on %s are already mounted.", disk.path)}
+		if any_mounted {
+			return {true, fmt.tprintf("All partitions on %s are already mounted.", target)}
 		}
-		return {true, fmt.tprintf("No mountable partitions found on %s.", disk.path)}
+		return {true, fmt.tprintf("No mountable partitions found on %s.", target)}
 	}
 
 	for device_path in candidates {
@@ -267,7 +346,7 @@ mount_disk_partitions :: proc(disk: Disk_Info, busy: Busy = {}) -> Operation_Res
 		}
 	}
 
-	list := strings.join(candidates[:], ", ", context.temp_allocator)
+	list := strings.join(candidates, ", ", context.temp_allocator)
 	return {true, fmt.tprintf("Successfully mounted %s.", list)}
 }
 

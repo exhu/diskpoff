@@ -10,6 +10,8 @@ It is a port of the D program in `diskpoff-tui-d/`.
   and count of mounted filesystems plus unlocked LUKS containers. Expanding a device shows its
   partition tree.
 - **Partition management**: mounts, unmounts and locks a single partition or all partitions of a disk.
+- **LUKS**: `M` on a locked container asks for its passphrase and unlocks it. `U` unmounts
+  everything inside a container and locks it. See [LUKS](#luks).
 - **Safe power off**: unmounts and locks everything on a disk, then runs `udisksctl power-off`.
   It refuses to do anything if swap is active on the disk.
 - **Status line**: shows a spinner while a command runs, and reports errors.
@@ -24,7 +26,8 @@ Everything is listed, but not everything can be unmounted or powered off.
   `/usr` or `/var`, even if it is external. `U` and `P` are refused for the disk and its partitions,
   except as described below.
 - **Internal disk** (marked `[internal]`): a disk that `lsblk` reports as neither hotplug nor
-  removable, and not connected over USB. `U` and `P` are refused in the same way. `M` still works.
+  removable, and not connected over USB. `U` and `P` are refused in the same way. `M` still works,
+  including unlocking. A container unlocked this way cannot be locked again from the TUI.
 - **Swap partitions**: `U` is refused on them. While swap is active, `P` is refused for its disk,
   and `U` on the disk unmounts the rest but does not lock a LUKS container that holds the swap.
 
@@ -47,9 +50,28 @@ that is reported as none of hotplug, removable or USB counts as internal.
 Before `M`, `U` and `P` the disks are queried again. Nothing is done if the selected device is gone,
 or its disk has a different name or serial number. Keys typed while an operation runs are ignored.
 
+## LUKS
+
+What `M` does depends on the selected row:
+
+- **Locked container**: asks for the passphrase and unlocks it. Nothing is mounted yet.
+- **Unlocked container** (or an LVM volume with others below it): mounts everything inside it.
+- **Disk**: mounts the other partitions, then asks for the passphrase of each locked container in
+  turn, and mounts what is inside after unlocking it.
+
+The passphrase is typed on the status line, shown as `*`. `Enter` unlocks, `Backspace` deletes,
+`Ctrl+U` clears. `Esc` skips the container, and cancels if it is the last one. All other characters,
+including `Q`, are part of the passphrase. A failed unlock or mount stops there; press `M` again to
+retry.
+
+The passphrase is passed to `udisksctl unlock` through a pipe, not in its arguments or in a file, and
+is not written to the error log. Unlocking with a key file is not supported.
+
 ## Known limitations
 
 - Locking a LUKS container fails if LVM volumes inside it are still active.
+- LVM volumes inside a LUKS container may become active only after the unlock has finished. If
+  they are not mounted, press `M` again.
 - A device mounted in several places may need `U` more than once.
 
 ## Keybindings
@@ -61,7 +83,7 @@ or its disk has a different name or serial number. Keys typed while an operation
 | `PgUp` / `PgDn`    | Move by a page                                                    |
 | `Home` / `End`     | Jump to the first or last row                                     |
 | `Enter`            | Expand or collapse the selected device                            |
-| `M`                | Mount all partitions (except swap), or the selected partition     |
+| `M`                | Mount the device or the selected partition, or unlock LUKS        |
 | `U`                | Unmount and lock the whole device, or the selected partition      |
 | `P`                | Unmount, lock and power off the device (also from a partition row) |
 | `R`                | Refresh the device list                                           |

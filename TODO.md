@@ -1,6 +1,8 @@
 # TODO
 
-- support luks lock and unlock work as mount/unmount (M on locked luks asks for password, U on luks unmounts dependent mounted volumes and locks)
+- [x] support luks lock and unlock work as mount/unmount (M on locked luks asks for password, U on luks unmounts dependent mounted volumes and locks)
+  - Tested with stub commands, and `udisksctl unlock` alone with a loop device. A test in the TUI
+    with a real removable LUKS drive is still needed.
 - [x] allow partitions which are user mountable (via /etc/fstab entry) event when they point to internal drive to be unmountable via TUI
 - [ ] **Recheck the poweroff bug** reported against the D version: "on the screen tries to poweroff
   all partitions even when they are not mounted". Test with a removable drive that has nothing

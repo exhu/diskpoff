@@ -435,6 +435,14 @@ test_format_operation_error :: proc(t: ^testing.T) {
 		format_operation_error("unmount", "/dev/sdb1", "Error unmounting /dev/sdb1: target is busy\n"),
 		"Failed to unmount /dev/sdb1: target is busy",
 	)
+	daemon_error :=
+		"Error unlocking /dev/sdb1: GDBus.Error:org.freedesktop.UDisks2.Error.Failed: " +
+		"Error unlocking /dev/sdb1: Failed to activate device: Incorrect passphrase."
+	testing.expect_value(
+		t,
+		format_operation_error("unlock", "/dev/sdb1", daemon_error),
+		"Failed to unlock /dev/sdb1: Failed to activate device: Incorrect passphrase.",
+	)
 }
 
 @(test)
@@ -480,4 +488,92 @@ test_layout_and_truncation :: proc(t: ^testing.T) {
 	testing.expect_value(t, truncate_or_pad("abc", 5), "abc  ")
 	testing.expect_value(t, truncate_or_pad("└─ abcdef", 6), "└─ ...")
 	testing.expect_value(t, truncate_or_pad("abcdef", 2), "ab")
+}
+
+@(test)
+test_run_command_input :: proc(t: ^testing.T) {
+	input := "pass phrase\twith ünïcode, no newline"
+	result := run_command({"sh", "-c", "cat; printf '|'"}, "test", input = transmute([]byte)input)
+	testing.expect_value(t, result.exit_code, 0)
+	testing.expect_value(t, result.output, "pass phrase\twith ünïcode, no newline|")
+}
+
+@(test)
+test_unlock_failure :: proc(t: ^testing.T) {
+	secret := "secret"
+	result := unlock_device("/dev/test-locked", transmute([]byte)secret)
+	testing.expect(t, !result.success)
+	testing.expectf(t, strings.has_prefix(result.message, "Failed to unlock /dev/test-locked"), "got %q", result.message)
+	testing.expect(t, !strings.contains(result.message, secret))
+}
+
+// A locked, an unlocked with a locked one inside, and an unlocked LVM without active volumes
+LOCKED_JSON :: `{"blockdevices": [
+	{"path": "/dev/test-a", "type": "disk", "children": [
+		{"path": "/dev/test-a1", "type": "part", "fstype": "crypto_LUKS"},
+		{"path": "/dev/test-a2", "type": "part", "fstype": "crypto_LUKS", "children": [
+			{"path": "/dev/mapper/test-outer", "type": "crypt", "fstype": "crypto_LUKS"}
+		]},
+		{"path": "/dev/test-a3", "type": "part", "fstype": "crypto_LUKS", "children": [
+			{"path": "/dev/mapper/test-pv", "type": "crypt", "fstype": "LVM2_member"}
+		]}
+	]},
+	{"path": "/dev/test-b", "type": "disk", "fstype": "crypto_LUKS"},
+	{"path": "/dev/test-c", "type": "disk", "fstype": "crypto_LUKS", "children": [
+		{"path": "/dev/mapper/test-c", "type": "crypt", "fstype": "ext4"}
+	]}
+]}`
+
+@(test)
+test_locked_containers :: proc(t: ^testing.T) {
+	arena: virtual.Arena
+	defer virtual.arena_destroy(&arena)
+	disks := parse(t, &arena, LOCKED_JSON)
+
+	expected := [][]string{{"/dev/test-a1", "/dev/mapper/test-outer"}, {"/dev/test-b"}, {}}
+	for disk, i in disks {
+		locked := make([dynamic]string, context.temp_allocator)
+		collect_locked_for_disk(disk, &locked)
+		expect_paths(t, locked[:], expected[i])
+	}
+
+	inner, found := find_partition(disks[0].partitions, "/dev/mapper/test-outer")
+	testing.expect(t, found)
+	testing.expect(t, is_locked_luks(inner))
+	_, missing := find_partition(disks[0].partitions, "/dev/test-none")
+	testing.expect(t, !missing)
+
+	// Inactive LVM is not passed to udisksctl
+	lvm, _ := find_partition(disks[0].partitions, "/dev/test-a3")
+	testing.expect_value(t, mount_partition_tree(lvm).message, "No mountable partitions found on /dev/test-a3.")
+}
+
+@(test)
+test_passphrase_edit :: proc(t: ^testing.T) {
+	passphrase: Passphrase
+	text :: proc(p: ^Passphrase) -> string {
+		return string(p.bytes[:p.length])
+	}
+
+	for char in "aq ü\t\x01" {
+		passphrase_edit(&passphrase, char)
+	}
+	testing.expect_value(t, text(&passphrase), "aq ü")
+	passphrase_edit(&passphrase, 0x7f) // removes both bytes of ü
+	testing.expect_value(t, text(&passphrase), "aq ")
+	passphrase_edit(&passphrase, 0x08)
+	testing.expect_value(t, text(&passphrase), "aq")
+	passphrase_edit(&passphrase, 0x15)
+	testing.expect_value(t, passphrase.length, 0)
+	passphrase_edit(&passphrase, 0x7f)
+	testing.expect_value(t, passphrase.length, 0)
+
+	for _ in 0 ..< PASSPHRASE_CAPACITY - 1 {
+		passphrase_edit(&passphrase, 'x')
+	}
+	passphrase_edit(&passphrase, 'ü') // does not fit
+	testing.expect_value(t, passphrase.length, PASSPHRASE_CAPACITY - 1)
+
+	passphrase_wipe(&passphrase)
+	testing.expect_value(t, passphrase, Passphrase{})
 }

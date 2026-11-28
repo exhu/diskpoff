@@ -406,7 +406,6 @@ is_partition_mounted :: proc(part: Partition_Info) -> bool {
 	return false
 }
 
-@(private = "file")
 collect_mountable_from_tree :: proc(part: Partition_Info, candidates, already_mounted: ^[dynamic]string) {
 	if is_swap_partition(part) {
 		return
@@ -420,8 +419,9 @@ collect_mountable_from_tree :: proc(part: Partition_Info, candidates, already_mo
 		return
 	}
 
-	// Locked LUKS containers cannot be mounted without unlocking
-	if part.fstype == "crypto_LUKS" {
+	// Locked LUKS containers cannot be mounted without unlocking. An LVM physical volume
+	// without children has no active logical volumes.
+	if part.fstype == "crypto_LUKS" || part.fstype == "LVM2_member" {
 		return
 	}
 
@@ -445,4 +445,45 @@ collect_mountable_for_disk :: proc(disk: Disk_Info, candidates, already_mounted:
 	for part in disk.partitions {
 		collect_mountable_from_tree(part, candidates, already_mounted)
 	}
+}
+
+is_locked_luks :: proc(part: Partition_Info) -> bool {
+	return part.fstype == "crypto_LUKS" && len(part.children) == 0
+}
+
+@(private = "file")
+collect_locked_from_tree :: proc(part: Partition_Info, locked: ^[dynamic]string) {
+	if is_locked_luks(part) {
+		append_unique(locked, part.path)
+	}
+	for child in part.children {
+		collect_locked_from_tree(child, locked)
+	}
+}
+
+// The locked LUKS containers of a disk
+collect_locked_for_disk :: proc(disk: Disk_Info, locked: ^[dynamic]string) {
+	// Without partitions, the container is directly on the disk
+	if len(disk.partitions) == 0 {
+		if disk.fstype == "crypto_LUKS" {
+			append_unique(locked, disk.path)
+		}
+		return
+	}
+	for part in disk.partitions {
+		collect_locked_from_tree(part, locked)
+	}
+}
+
+// Searches the whole tree for the partition with this path
+find_partition :: proc(parts: []Partition_Info, path: string) -> (found: Partition_Info, ok: bool) {
+	for part in parts {
+		if part.path == path {
+			return part, true
+		}
+		if found, ok = find_partition(part.children, path); ok {
+			return
+		}
+	}
+	return {}, false
 }
