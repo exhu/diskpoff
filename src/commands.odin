@@ -1,4 +1,4 @@
-// Running of lsblk/udisksctl and the disk operations built on top of them.
+// Running of lsblk/findmnt/udisksctl and the disk operations built on top of them.
 package main
 
 import "core:fmt"
@@ -133,9 +133,34 @@ command_error_text :: proc(result: Command_Result) -> string {
 	return result.error if result.error != "" else result.output
 }
 
+// The fstab entries that users may mount, allocated with the temporary allocator.
+// On any failure there are none, so that nothing on a protected disk can be unmounted.
+@(private = "file")
+fetch_fstab_entries :: proc(busy: Busy) -> []Fstab_Entry {
+	command := []string{"findmnt", "--fstab", "--evaluate", "-J", "-o", "SOURCE,TARGET,OPTIONS"}
+
+	result := run_command(command, "Reading fstab (findmnt)...", busy)
+	if result.exit_code != 0 {
+		// findmnt fails without any output if there is nothing to list
+		text := command_error_text(result)
+		if text != "" && !quit_requested() {
+			log_error(fmt.tprintf("findmnt error: %s", sanitize(text, context.temp_allocator)))
+		}
+		return nil
+	}
+
+	entries, ok := parse_findmnt_json(result.output, context.temp_allocator)
+	if !ok {
+		log_error("findmnt error: cannot parse its JSON output")
+	}
+	return entries
+}
+
 // Queries the disks. On success the result is allocated in `arena`.
 // A non-empty `error_message` means failure.
 fetch_disks :: proc(arena: ^virtual.Arena, busy: Busy = {}) -> (disks: []Disk_Info, error_message: string) {
+	entries := fetch_fstab_entries(busy)
+
 	command := []string {
 		"lsblk",
 		"-J",
@@ -150,7 +175,7 @@ fetch_disks :: proc(arena: ^virtual.Arena, busy: Busy = {}) -> (disks: []Disk_In
 	}
 
 	ok: bool
-	disks, ok = parse_lsblk_json(result.output, virtual.arena_allocator(arena))
+	disks, ok = parse_lsblk_json(result.output, virtual.arena_allocator(arena), entries)
 	if !ok {
 		return nil, "lsblk error: cannot parse its JSON output"
 	}
@@ -315,11 +340,23 @@ unmount_and_lock_partition :: proc(
 	state: Subtree_State,
 	busy: Busy = {},
 ) -> Operation_Result {
-	if refusal, refused := check_protection("unmount", disk); refused {
+	done := fmt.tprintf("Successfully unmounted %s.", device_path)
+	refusal, refused := check_protection("unmount", disk)
+	if !refused {
+		return unmount_target(device_path, done, state, busy)
+	}
+
+	// On a protected disk, only filesystems that fstab lets users mount can be unmounted
+	if len(state.mount_paths) == 0 || len(state.fixed_mount_paths) > 0 {
 		return refusal
 	}
-	done := fmt.tprintf("Successfully unmounted %s.", device_path)
-	return unmount_target(device_path, done, state, busy)
+	// fstab says nothing about locking, so LUKS containers stay unlocked
+	filesystems_only := state
+	filesystems_only.crypt_lock_paths = {}
+	if state.crypt_unlocked_count > 0 {
+		done = fmt.tprintf("Successfully unmounted %s, LUKS is left unlocked (protected disk).", device_path)
+	}
+	return unmount_target(device_path, done, filesystems_only, busy)
 }
 
 unmount_and_lock_disk :: proc(disk: Disk_Info, busy: Busy = {}) -> Operation_Result {

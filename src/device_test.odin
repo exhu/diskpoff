@@ -205,6 +205,114 @@ test_protected_disks_are_refused :: proc(t: ^testing.T) {
 	}
 }
 
+// Mounted filesystems on an internal disk. The paths do not exist, see above.
+USER_JSON :: `{"blockdevices": [
+	{"name": "test-int", "path": "/dev/test-int", "tran": "sata", "type": "disk", "children": [
+		{"path": "/dev/test-int1", "type": "part", "fstype": "ext4", "mountpoints": ["/mnt/user"]},
+		{"path": "/dev/test-int2", "type": "part", "fstype": "ext4", "mountpoints": ["/mnt/other"]},
+		{"path": "/dev/test-int3", "type": "part", "fstype": "ext4", "mountpoints": ["/mnt/user3", "/mnt/extra"]},
+		{"path": "/dev/test-int4", "type": "part", "fstype": "ext4", "mountpoints": ["/home"]},
+		{"path": "/dev/test-int5", "type": "part", "fstype": "ext4", "mountpoints": [null]},
+		{"path": "/dev/test-int6", "type": "part", "fstype": "crypto_LUKS", "children": [
+			{"path": "/dev/mapper/test-data", "type": "crypt", "fstype": "ext4", "mountpoints": ["/mnt/enc"]}
+		]}
+	]}
+]}`
+
+USER_ENTRIES := [?]Fstab_Entry {
+	{"/dev/test-int1", "/mnt/user"},
+	{"/dev/test-wrong", "/mnt/other"}, // another device
+	{"/dev/test-int2", "/mnt/elsewhere"}, // another mount point
+	{"/dev/test-int3", "/mnt/user3"}, // /mnt/extra is not listed
+	{"/dev/test-int4", "/home"},
+	{"/dev/test-int5", "/mnt/idle"},
+	{"/dev/mapper/test-data", "/mnt/enc"},
+}
+
+@(test)
+test_parse_findmnt :: proc(t: ^testing.T) {
+	arena: virtual.Arena
+	defer virtual.arena_destroy(&arena)
+	text := `{"filesystems": [
+		{"source": "/dev/a", "target": "/a", "options": "noauto,user"},
+		{"source": "/dev/b", "target": "/b", "options": "users,noatime"},
+		{"source": "/dev/c", "target": "/c", "options": "defaults"},
+		{"source": "/dev/d", "target": "/d", "options": "nouser"},
+		{"source": "/dev/e", "target": "/e", "options": "user,nouser"},
+		{"source": "//host/f", "target": "/f", "options": "user=name,uid=1000"},
+		{"source": null, "target": "/g", "options": "user"},
+		{"source": "/dev/h", "target": "none", "options": null},
+		{"source": "/dev/i", "target": "/i", "options": "nouser,user"}
+	]}`
+	entries, ok := parse_findmnt_json(text, virtual.arena_allocator(&arena))
+	testing.expect(t, ok)
+	expected := [?]Fstab_Entry{{"/dev/a", "/a"}, {"/dev/b", "/b"}, {"/dev/i", "/i"}}
+	testing.expectf(t, slice.equal(entries, expected[:]), "got %v", entries)
+
+	for invalid in ([]string{"", "[]", `{"blockdevices": []}`, `{"filesystems": [`}) {
+		_, valid := parse_findmnt_json(invalid, virtual.arena_allocator(&arena))
+		testing.expectf(t, !valid, "accepted %q", invalid)
+	}
+}
+
+@(test)
+test_user_mountable_partitions :: proc(t: ^testing.T) {
+	arena: virtual.Arena
+	defer virtual.arena_destroy(&arena)
+	disks, ok := parse_lsblk_json(USER_JSON, virtual.arena_allocator(&arena), USER_ENTRIES[:])
+	testing.expect(t, ok)
+	disk := disks[0]
+	// /home makes it the system disk
+	testing.expect_value(t, disk.protection, Protection.System)
+	expect_paths(t, disk.fixed_mount_paths[:], {"/dev/test-int2", "/dev/test-int3", "/dev/test-int4"})
+
+	// Refused without running any command
+	for part in disk.partitions[1:5] {
+		testing.expect_value(
+			t,
+			unmount_and_lock_partition(disk, part.path, part.state).message,
+			"Cannot unmount /dev/test-int: it is the system disk (protected).",
+		)
+	}
+
+	// Allowed: udisksctl runs, and fails because the device does not exist
+	allowed := disk.partitions[0]
+	result := unmount_and_lock_partition(disk, allowed.path, allowed.state)
+	testing.expect(t, !result.success)
+	testing.expectf(t, strings.has_prefix(result.message, "Failed to unmount /dev/test-int1"), "got %q", result.message)
+
+	luks := disk.partitions[5]
+	result = unmount_and_lock_partition(disk, luks.path, luks.state)
+	testing.expectf(t, strings.has_prefix(result.message, "Failed to unmount /dev/mapper/test-data"), "got %q", result.message)
+
+	// The whole disk stays protected even if everything mounted on it qualifies
+	only_user := disk
+	only_user.state = allowed.state
+	testing.expect_value(
+		t,
+		unmount_and_lock_disk(only_user).message,
+		"Cannot unmount /dev/test-int: it is the system disk (protected).",
+	)
+	testing.expect_value(
+		t,
+		power_off_disk(only_user).message,
+		"Cannot power off /dev/test-int: it is the system disk (protected).",
+	)
+
+	// Without fstab entries every mount is fixed
+	plain := parse(t, &arena, USER_JSON)
+	expect_paths(t, plain[0].fixed_mount_paths[:], plain[0].mount_paths[:])
+}
+
+@(test)
+test_home_marks_system_disk :: proc(t: ^testing.T) {
+	arena: virtual.Arena
+	defer virtual.arena_destroy(&arena)
+	disks := parse(t, &arena, `{"blockdevices": [{"name": "sda", "type": "disk", "hotplug": true,
+		"mountpoints": ["/home"]}]}`)
+	testing.expect_value(t, disks[0].protection, Protection.System)
+}
+
 @(test)
 test_active_swap_is_protected :: proc(t: ^testing.T) {
 	arena: virtual.Arena

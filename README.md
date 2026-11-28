@@ -1,7 +1,7 @@
 # diskpoff-tui
 
-A terminal user interface (TUI) for managing removable disk devices on Linux, using `lsblk` and
-`udisksctl`. Written in [Odin](https://odin-lang.org) with only its `base` and `core` libraries.
+A terminal user interface (TUI) for managing removable disk devices on Linux, using `lsblk`,
+`findmnt` and `udisksctl`. Written in [Odin](https://odin-lang.org) with only its `base` and `core` libraries.
 It is a port of the D program in `diskpoff-tui-d/`.
 
 ## Features
@@ -20,13 +20,26 @@ It is a port of the D program in `diskpoff-tui-d/`.
 
 Everything is listed, but not everything can be unmounted or powered off.
 
-- **System disk** (marked `[system]`): a disk holding `/`, `/boot`, `/boot/efi`, `/efi`, `/usr` or
-  `/var`, even if it is external. `U` and `P` are refused for the disk and its partitions.
+- **System disk** (marked `[system]`): a disk holding `/`, `/boot`, `/boot/efi`, `/efi`, `/home`,
+  `/usr` or `/var`, even if it is external. `U` and `P` are refused for the disk and its partitions,
+  except as described below.
 - **Internal disk** (marked `[internal]`): a disk that `lsblk` reports as neither hotplug nor
-  removable, and not connected over USB. `U` and `P` are refused in the same way. `M` still works,
-  but what it mounts there cannot be unmounted in this program.
+  removable, and not connected over USB. `U` and `P` are refused in the same way. `M` still works.
 - **Swap partitions**: `U` is refused on them. While swap is active, `P` is refused for its disk,
   and `U` on the disk unmounts the rest but does not lock a LUKS container that holds the swap.
+
+**User-mountable partitions:** on a system or internal disk, `U` on a partition row works if
+`/etc/fstab` lets users mount what is mounted there (option `user` or `users`):
+
+- Every place where the filesystem is mounted must be the mount point of such an entry for that
+  device, and must not be one of the system mount points above.
+- If the row has several mounted filesystems below it, all of them must qualify.
+- LUKS containers are left unlocked.
+- `U` on the disk row and `P` are still refused.
+
+`udisksctl` applies its own permission checks. With `user`, as opposed to `users`, unmounting a
+filesystem that someone else (such as root) mounted can fail. fstab is read with `findmnt`; if that
+fails, the error is logged and nothing on a protected disk can be unmounted.
 
 A SATA port with hotplug enabled in the firmware makes its disk count as external. An external disk
 that is reported as none of hotplug, removable or USB counts as internal.

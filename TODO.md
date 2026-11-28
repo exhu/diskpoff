@@ -1,5 +1,6 @@
 # TODO
 
+- [x] allow partitions which are user mountable (via /etc/fstab entry) event when they point to internal drive to be unmountable via TUI
 - [ ] **Recheck the poweroff bug** reported against the D version: "on the screen tries to poweroff
   all partitions even when they are not mounted". Test with a removable drive that has nothing
   mounted: `P` should power it off without trying to unmount or lock anything first. The swap fix
