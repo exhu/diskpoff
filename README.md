@@ -14,6 +14,8 @@ It is a port of the D program in `diskpoff-tui-d/`.
   everything inside a container and locks it. See [LUKS](#luks).
 - **Safe power off**: unmounts and locks everything on a disk, then runs `udisksctl power-off`.
   It refuses to do anything if swap is active on the disk.
+- **Version**: the top bar shows the commit the binary was built from, with `-dirty` added if there
+  were uncommitted changes.
 - **Status line**: shows a spinner while a command runs, and reports errors.
 - **Error log**: errors are appended, with UTC timestamps, to
   `$XDG_STATE_HOME/diskpoff-tui/errors.log` (by default `~/.local/state/diskpoff-tui/errors.log`).
@@ -94,10 +96,12 @@ is not written to the error log. Unlocking with a key file is not supported.
 ## Build and run
 
 ```bash
-mkdir -p build
-odin build src -out:build/diskpoff-tui
+./build.sh
 ./build/diskpoff-tui
 ```
+
+`build.sh` passes the current commit hash to the compiler as the version shown in the TUI. A binary
+built with a plain `odin build` works too, but shows `unknown`.
 
 To run the tests:
 
