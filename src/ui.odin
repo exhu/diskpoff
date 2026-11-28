@@ -28,7 +28,7 @@ VERSION :: #config(VERSION, "unknown")
 @(private = "file")
 TITLE :: " Removable Disks Manager (diskpoff-tui) " + VERSION + " "
 @(private = "file")
-HELP :: "[ J/K: Nav | Enter: Expand/Collapse | M: Mount | U: Unmount | P: Poweroff | R: Refresh | Q: Quit ] "
+HELP :: " [ J/K: Nav | Enter: Expand/Collapse | M: Mount | U: Unmount | P: Poweroff | R: Refresh | Q: Quit ] "
 
 // How often the event loop looks for signals that arrived outside of poll()
 @(private = "file")
@@ -806,29 +806,26 @@ draw :: proc(app: ^App) {
 
 	strings.write_string(&frame, COLOR_NORMAL + ansi.CSI + "2" + ansi.ED)
 
-	if width < 20 || height < 6 {
+	if width < 20 || height < 8 {
 		move_to(&frame, 0, 0)
 		strings.write_string(&frame, "Window too small")
 		draw_status_line(app, &frame, width, height)
 		return
 	}
 
-	frame_top := 1
+	frame_top := 2
 	frame_bottom := height - 2
 	view_height := max(1, frame_bottom - frame_top + 1 - 4)
 	cols := column_layout(width)
 
 	update_scroll_offset(app, view_height)
 
-	// Title bar
-	spacing := max(0, width - len(TITLE) - len(HELP))
-	title := strings.concatenate(
-		{TITLE, truncate_or_pad("", spacing), HELP},
-		context.temp_allocator,
-	)
-	move_to(&frame, 0, 0)
+	// Title bar and help line
 	strings.write_string(&frame, COLOR_BRIGHT)
-	strings.write_string(&frame, clip(title, width))
+	for text, y in ([?]string{TITLE, HELP}) {
+		move_to(&frame, 0, y)
+		strings.write_string(&frame, clip(text, width))
+	}
 	strings.write_string(&frame, COLOR_NORMAL)
 
 	// Table header
@@ -887,7 +884,7 @@ handle_key :: proc(app: ^App, key: Key) -> (keep_running, ran_operation: bool) {
 	}
 
 	_, height := screen_size()
-	page_step := max(1, height - 6)
+	page_step := max(1, height - 7)
 
 	switch key.code {
 	case .Escape:
