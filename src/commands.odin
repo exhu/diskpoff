@@ -265,10 +265,14 @@ format_operation_error :: proc(action, device_path, raw_error: string) -> string
 		return fmt.tprintf("Failed to %s %s.", action, device_path)
 	}
 
+	verb, sep, rest := strings.partition(action, " ")
+	gerund := fmt.tprintf("%sing%s%s", verb, sep, rest)
+
 	prefixes := [?]string {
-		fmt.tprintf("Error %sing %s: ", action, device_path),
+		fmt.tprintf("Error %s %s: ", gerund, device_path),
+		fmt.tprintf("Error %s drive: ", gerund),
 		fmt.tprintf("Error %s %s: ", action, device_path),
-		fmt.tprintf("Error %sing: ", action),
+		fmt.tprintf("Error %s: ", gerund),
 		fmt.tprintf("Error %s: ", action),
 		"Error: ",
 	}

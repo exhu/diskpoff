@@ -158,7 +158,11 @@ parse_key :: proc(input: []byte) -> (key: Key, consumed: int) {
 		case 0x1b:
 			return {code = .Escape}, 1
 		case:
-			return {}, 2 // Alt+key
+			if !utf8.full_rune(input[1:]) {
+				return {}, 0
+			}
+			_, size := utf8.decode_rune(input[1:])
+			return {}, 1 + size // Alt+key
 		}
 		// Parameters, followed by a final byte in the range '@'..'~'
 		for i := 2; i < len(input); i += 1 {
@@ -173,6 +177,9 @@ parse_key :: proc(input: []byte) -> (key: Key, consumed: int) {
 		return {}, 0
 	}
 	char, size := utf8.decode_rune(input)
+	if char == utf8.RUNE_ERROR {
+		return {}, size
+	}
 	return {code = .Char, char = char}, size
 }
 

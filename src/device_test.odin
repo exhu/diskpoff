@@ -443,6 +443,14 @@ test_format_operation_error :: proc(t: ^testing.T) {
 		format_operation_error("unlock", "/dev/sdb1", daemon_error),
 		"Failed to unlock /dev/sdb1: Failed to activate device: Incorrect passphrase.",
 	)
+	power_error :=
+		"Error powering off drive: GDBus.Error:org.freedesktop.UDisks2.Error.Failed: " +
+		"Error powering off drive: The drive is busy"
+	testing.expect_value(
+		t,
+		format_operation_error("power off", "/dev/sdb", power_error),
+		"Failed to power off /dev/sdb: The drive is busy",
+	)
 }
 
 @(test)
@@ -479,6 +487,9 @@ test_parse_key :: proc(t: ^testing.T) {
 	check(t, "\e[4~", .End, 4)
 	check(t, "\e[1;5C", .Unknown, 6)
 	check(t, "\e[5", .Unknown, 0)
+	check(t, "\eü", .Unknown, 3)
+	check(t, "\e\xc3", .Unknown, 0)
+	check(t, "\x80", .Unknown, 1)
 }
 
 @(test)
@@ -576,4 +587,36 @@ test_passphrase_edit :: proc(t: ^testing.T) {
 
 	passphrase_wipe(&passphrase)
 	testing.expect_value(t, passphrase, Passphrase{})
+}
+
+@(test)
+test_update_scroll_offset :: proc(t: ^testing.T) {
+	app: App
+	defer app_destroy(&app)
+	app.rows = make([dynamic]Ui_Row, 20, virtual.arena_allocator(&app.rows_arena))
+
+	app.selected = 19
+	app.scroll_offset = 10
+	update_scroll_offset(&app, 10)
+	testing.expect_value(t, app.scroll_offset, 10)
+
+	// Viewport grows taller: scroll_offset pulls up to eliminate trailing blank rows
+	update_scroll_offset(&app, 15)
+	testing.expect_value(t, app.scroll_offset, 5)
+
+	update_scroll_offset(&app, 25)
+	testing.expect_value(t, app.scroll_offset, 0)
+
+	// Rows shrink (e.g. collapsed) while scrolled down
+	app.selected = 11
+	app.scroll_offset = 10
+	resize(&app.rows, 12)
+	update_scroll_offset(&app, 10)
+	testing.expect_value(t, app.scroll_offset, 2)
+
+	// Empty list resets scroll_offset to 0
+	clear(&app.rows)
+	app.selected = 0
+	update_scroll_offset(&app, 10)
+	testing.expect_value(t, app.scroll_offset, 0)
 }

@@ -120,7 +120,7 @@ show_status :: proc(app: ^App, type: Status_Type, message: string) {
 @(private = "file")
 set_status :: proc(app: ^App, type: Status_Type, message: string) {
 	show_status(app, type, message)
-	if type == .Error {
+	if type == .Error && !quit_requested() {
 		log_error(message)
 	}
 }
@@ -789,13 +789,13 @@ draw_framed_line :: proc(frame: ^strings.Builder, y, width: int, text, color: st
 	strings.write_string(frame, BOX_V)
 }
 
-@(private = "file")
 update_scroll_offset :: proc(app: ^App, view_height: int) {
 	if app.selected < app.scroll_offset {
 		app.scroll_offset = app.selected
 	} else if app.selected >= app.scroll_offset + view_height {
 		app.scroll_offset = app.selected - view_height + 1
 	}
+	app.scroll_offset = clamp(app.scroll_offset, 0, max(0, len(app.rows) - view_height))
 }
 
 @(private = "file")
