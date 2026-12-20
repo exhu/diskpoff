@@ -106,6 +106,10 @@ built with a plain `odin build` works too, but shows `unknown`.
 For a smaller binary, run `./build.sh --release`. It optimizes for size and strips symbols; runtime
 checks stay enabled.
 
+`./build.sh --small` makes the smallest build. On top of `--release` it packs relocations
+(needs glibc 2.36 or later), and panic messages lose their file and line. Runtime checks stay
+enabled.
+
 To run the tests:
 
 ```bash
