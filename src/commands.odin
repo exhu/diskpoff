@@ -18,8 +18,14 @@ Command_Result :: struct {
 
 // Called periodically while a command runs.
 Busy :: struct {
-	callback: proc(data: rawptr, description: string),
-	data:     rawptr,
+	callback:  proc(data: rawptr, description: string),
+	cancelled: proc(data: rawptr) -> bool,
+	data:      rawptr,
+}
+
+@(private = "file")
+is_cancelled :: proc(busy: Busy) -> bool {
+	return busy.cancelled != nil && busy.cancelled(busy.data)
 }
 
 Operation_Result :: struct {
@@ -42,7 +48,7 @@ run_command :: proc(
 	busy: Busy = {},
 	input: []byte = nil,
 ) -> Command_Result {
-	if quit_requested() {
+	if is_cancelled(busy) {
 		return command_failure("interrupted")
 	}
 
@@ -110,7 +116,7 @@ run_command :: proc(
 	chunk: [4096]byte = ---
 
 	for open_count > 0 {
-		if quit_requested() {
+		if is_cancelled(busy) {
 			interrupted = true
 			_ = os.process_kill(process)
 			break
@@ -175,7 +181,7 @@ fetch_fstab_entries :: proc(busy: Busy) -> []Fstab_Entry {
 	if result.exit_code != 0 {
 		// findmnt fails without any output if there is nothing to list
 		text := command_error_text(result)
-		if text != "" && !quit_requested() {
+		if text != "" && !is_cancelled(busy) {
 			log_error(fmt.tprintf("findmnt error: %s", sanitize(text, context.temp_allocator)))
 		}
 		return nil

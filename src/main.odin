@@ -1,6 +1,7 @@
 // diskpoff-tui: terminal UI for managing removable disks with lsblk and udisksctl.
 package main
 
+import tui "shared:ovisiotui"
 import "core:fmt"
 import "core:os"
 import "core:terminal"
@@ -15,15 +16,10 @@ run :: proc() -> int {
 		return 1
 	}
 
-	if !terminal_enter() {
-		message :: "Fatal error: cannot set up the terminal."
-		log_error(message)
-		fmt.eprintln(message)
-		return 1
-	}
-	defer terminal_leave()
+	context.allocator = tui.memcheck_begin()
 
 	app: App
+	app_init(&app)
 	defer app_destroy(&app)
 
 	app_run(&app)

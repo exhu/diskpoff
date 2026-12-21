@@ -1,5 +1,6 @@
 package main
 
+import tui "shared:ovisiotui"
 import "core:mem/virtual"
 import "core:os"
 import "core:slice"
@@ -468,34 +469,9 @@ test_run_command :: proc(t: ^testing.T) {
 }
 
 @(test)
-test_parse_key :: proc(t: ^testing.T) {
-	check :: proc(t: ^testing.T, input: string, code: Key_Code, consumed: int, loc := #caller_location) {
-		bytes := transmute([]byte)input
-		key, n := parse_key(bytes)
-		testing.expect_value(t, key.code, code, loc = loc)
-		testing.expect_value(t, n, consumed, loc = loc)
-	}
-	check(t, "j", .Char, 1)
-	check(t, "\r", .Enter, 1)
-	check(t, "\e", .Escape, 0)
-	check(t, "\e\e", .Escape, 1)
-	check(t, "\e[A", .Up, 3)
-	check(t, "\eOB", .Down, 3)
-	check(t, "\e[5~", .Page_Up, 4)
-	check(t, "\e[6~j", .Page_Down, 4)
-	check(t, "\e[H", .Home, 3)
-	check(t, "\e[4~", .End, 4)
-	check(t, "\e[1;5C", .Unknown, 6)
-	check(t, "\e[5", .Unknown, 0)
-	check(t, "\eü", .Unknown, 3)
-	check(t, "\e\xc3", .Unknown, 0)
-	check(t, "\x80", .Unknown, 1)
-}
-
-@(test)
 test_layout_and_truncation :: proc(t: ^testing.T) {
 	cols := column_layout(100)
-	testing.expect_value(t, cols, Column_Layout{dev = 25, name = 24, serial = 18, mnt = 28})
+	testing.expect_value(t, cols, Column_Layout{dev = 25, name = 26, serial = 18, mnt = 28})
 	testing.expect_value(t, truncate_or_pad("abc", 5), "abc  ")
 	testing.expect_value(t, truncate_or_pad("└─ abcdef", 6), "└─ ...")
 	testing.expect_value(t, truncate_or_pad("abcdef", 2), "ab")
@@ -559,64 +535,127 @@ test_locked_containers :: proc(t: ^testing.T) {
 	testing.expect_value(t, mount_partition_tree(lvm).message, "No mountable partitions found on /dev/test-a3.")
 }
 
-@(test)
-test_passphrase_edit :: proc(t: ^testing.T) {
-	passphrase: Passphrase
-	text :: proc(p: ^Passphrase) -> string {
-		return string(p.bytes[:p.length])
+@(private = "file")
+test_screen_text :: proc(app: ^App) -> string {
+	b := strings.builder_make(context.temp_allocator)
+	for y in 0 ..< app.tui_app.canvas.height {
+		strings.write_string(&b, tui.canvas_row_text(&app.tui_app.canvas, y))
+		strings.write_byte(&b, '\n')
 	}
+	return strings.to_string(b)
+}
 
-	for char in "aq ü\t\x01" {
-		passphrase_edit(&passphrase, char)
+@(private = "file")
+test_pump :: proc(app: ^App) -> (keep_running: bool) {
+	keep_running = true
+	for ev in tui.app_poll(&app.tui_app, 0) {
+		if ev.kind == .Timer {
+			break
+		}
+		if !app_handle_event(app, ev) {
+			keep_running = false
+			break
+		}
 	}
-	testing.expect_value(t, text(&passphrase), "aq ü")
-	passphrase_edit(&passphrase, 0x7f) // removes both bytes of ü
-	testing.expect_value(t, text(&passphrase), "aq ")
-	passphrase_edit(&passphrase, 0x08)
-	testing.expect_value(t, text(&passphrase), "aq")
-	passphrase_edit(&passphrase, 0x15)
-	testing.expect_value(t, passphrase.length, 0)
-	passphrase_edit(&passphrase, 0x7f)
-	testing.expect_value(t, passphrase.length, 0)
+	tui.app_draw(&app.tui_app)
+	return
+}
 
-	for _ in 0 ..< PASSPHRASE_CAPACITY - 1 {
-		passphrase_edit(&passphrase, 'x')
-	}
-	passphrase_edit(&passphrase, 'ü') // does not fit
-	testing.expect_value(t, passphrase.length, PASSPHRASE_CAPACITY - 1)
-
-	passphrase_wipe(&passphrase)
-	testing.expect_value(t, passphrase, Passphrase{})
+@(private = "file")
+test_load_sample_disks :: proc(t: ^testing.T, app: ^App) {
+	disks, ok := parse_lsblk_json(SAMPLE_JSON, virtual.arena_allocator(&app.disk_arenas[0]))
+	testing.expect(t, ok)
+	app.active_arena = 0
+	app.disks = disks
+	rebuild_rows(app)
+	tui.app_draw(&app.tui_app)
 }
 
 @(test)
-test_update_scroll_offset :: proc(t: ^testing.T) {
+test_ui_render_and_navigation :: proc(t: ^testing.T) {
+	be: tui.Test_Backend
+	tui.test_backend_init(&be, 100, 24)
+	defer tui.test_backend_destroy(&be)
+
 	app: App
+	app_init(&app, tui.test_backend(&be))
 	defer app_destroy(&app)
-	app.rows = make([dynamic]Ui_Row, 20, virtual.arena_allocator(&app.rows_arena))
 
-	app.selected = 19
-	app.scroll_offset = 10
-	update_scroll_offset(&app, 10)
-	testing.expect_value(t, app.scroll_offset, 10)
+	test_load_sample_disks(t, &app)
+	screen := test_screen_text(&app)
+	for want in ([]string{"Device", "Model / Name", "Serial", "/dev/sdb", "/dev/sdc", "Mount", "Quit"}) {
+		testing.expectf(t, strings.contains(screen, want), "%q missing from screen:\n%s", want, screen)
+	}
 
-	// Viewport grows taller: scroll_offset pulls up to eliminate trailing blank rows
-	update_scroll_offset(&app, 15)
-	testing.expect_value(t, app.scroll_offset, 5)
+	// Move down to /dev/sdc with 'j' and expand with Enter
+	tui.test_backend_feed(&be, "j\r")
+	testing.expect(t, test_pump(&app))
+	testing.expect_value(t, app.list_model.selected, 1)
+	screen = test_screen_text(&app)
+	testing.expect(t, strings.contains(screen, "/dev/sdc1"))
+	testing.expect(t, strings.contains(screen, "/dev/mapper/"))
+	testing.expect(t, strings.contains(screen, "/mnt/backup"))
+	testing.expect_value(t, len(app.rows), 4)
+	testing.expect_value(t, app.rows[3].path, "/dev/mapper/luks-backup")
 
-	update_scroll_offset(&app, 25)
-	testing.expect_value(t, app.scroll_offset, 0)
+	// Move up to /dev/sdb with 'k', expand, then collapse
+	tui.test_backend_feed(&be, "k\r")
+	testing.expect(t, test_pump(&app))
+	testing.expect_value(t, app.list_model.selected, 0)
+	testing.expect(t, strings.contains(test_screen_text(&app), "/dev/sdb1"))
 
-	// Rows shrink (e.g. collapsed) while scrolled down
-	app.selected = 11
-	app.scroll_offset = 10
-	resize(&app.rows, 12)
-	update_scroll_offset(&app, 10)
-	testing.expect_value(t, app.scroll_offset, 2)
+	tui.test_backend_feed(&be, "\r")
+	testing.expect(t, test_pump(&app))
+	testing.expect(t, !strings.contains(test_screen_text(&app), "/dev/sdb1"))
+}
 
-	// Empty list resets scroll_offset to 0
-	clear(&app.rows)
-	app.selected = 0
-	update_scroll_offset(&app, 10)
-	testing.expect_value(t, app.scroll_offset, 0)
+@(test)
+test_ui_resize_and_ascii_theme :: proc(t: ^testing.T) {
+	be: tui.Test_Backend
+	tui.test_backend_init(&be, 100, 20)
+	defer tui.test_backend_destroy(&be)
+
+	app: App
+	app_init(&app, tui.test_backend(&be))
+	defer app_destroy(&app)
+
+	test_load_sample_disks(t, &app)
+	tui.test_backend_feed(&be, "\r")
+	testing.expect(t, test_pump(&app))
+
+	// Resize to 80x16
+	tui.test_backend_resize(&be, 80, 16)
+	testing.expect(t, test_pump(&app))
+	testing.expect_value(t, tui.app_screen_size(&app.tui_app), tui.Size{80, 16})
+	testing.expect(t, app.last_table_w < 80)
+
+	// Switch to Turbo Vision (ASCII) theme (index 1)
+	testing.expect(t, app_handle_event(&app, tui.event_of(.Activated, CMD_THEME_BASE + 1)))
+	tui.app_draw(&app.tui_app)
+	screen := test_screen_text(&app)
+	testing.expect(t, strings.contains(screen, "+- /dev/sdb1"))
+	testing.expect(t, !strings.contains(screen, "└─"))
+	testing.expect(t, !strings.contains(screen, "│"))
+}
+
+@(test)
+test_ui_quit_keys :: proc(t: ^testing.T) {
+	for input in ([]string{"q", "\x1b"}) {
+		be: tui.Test_Backend
+		tui.test_backend_init(&be, 80, 20)
+		defer tui.test_backend_destroy(&be)
+
+		app: App
+		app_init(&app, tui.test_backend(&be))
+		defer app_destroy(&app)
+		tui.app_draw(&app.tui_app)
+
+		tui.test_backend_feed(&be, input)
+		// Flush pending Escape on second poll if needed
+		keep := test_pump(&app)
+		if keep {
+			keep = test_pump(&app)
+		}
+		testing.expectf(t, !keep, "expected %q to quit", input)
+	}
 }

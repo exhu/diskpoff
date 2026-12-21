@@ -1,8 +1,8 @@
 # diskpoff-tui
 
 A terminal user interface (TUI) for managing removable disk devices on Linux, using `lsblk`,
-`findmnt` and `udisksctl`. Written in [Odin](https://odin-lang.org) with only its `base` and `core` libraries.
-It is a port of the D program in `diskpoff-tui-d/`.
+`findmnt` and `udisksctl`. Written in [Odin](https://odin-lang.org) using the
+[ovisiotui](../ovisiotui) TUI library (imported via Odin's `shared` collection).
 
 ## Features
 
@@ -14,8 +14,11 @@ It is a port of the D program in `diskpoff-tui-d/`.
   everything inside a container and locks it. See [LUKS](#luks).
 - **Safe power off**: unmounts and locks everything on a disk, then runs `udisksctl power-off`.
   It refuses to do anything if swap is active on the disk.
-- **Version**: the top bar shows the commit the binary was built from, with `-dirty` added if there
-  were uncommitted changes.
+- **Menu bar, themes and mouse support**: top menu bar (`F10`) for device actions, runtime theme
+  switching (including ASCII and monochrome themes), and help; full mouse support (click,
+  double-click to expand/collapse, scroll wheel, scrollbar, menus and status bar).
+- **Version**: the main pane title shows the commit the binary was built from, with `-dirty` added
+  if there were uncommitted changes.
 - **Status line**: shows a spinner while a command runs, and reports errors.
 - **Error log**: errors are appended, with UTC timestamps, to
   `$XDG_STATE_HOME/diskpoff-tui/errors.log` (by default `~/.local/state/diskpoff-tui/errors.log`).
@@ -61,13 +64,13 @@ What `M` does depends on the selected row:
 - **Disk**: mounts the other partitions, then asks for the passphrase of each locked container in
   turn, and mounts what is inside after unlocking it.
 
-The passphrase is typed on the status line, shown as `*`. `Enter` unlocks, `Backspace` deletes,
-`Ctrl+U` clears. `Esc` skips the container, and cancels if it is the last one. All other characters,
-including `Q`, are part of the passphrase. A failed unlock or mount stops there; press `M` again to
-retry.
+The passphrase is entered in a modal password dialog, shown as `*`. `Enter` unlocks, `Backspace` /
+`Delete` edit, `Ctrl+U` clears before the cursor. `Esc` skips the container, and cancels if it is
+the last one. A failed unlock or mount stops there; press `M` again to retry.
 
-The passphrase is passed to `udisksctl unlock` through a pipe, not in its arguments or in a file, and
-is not written to the error log. Unlocking with a key file is not supported.
+The passphrase is passed to `udisksctl unlock` through a pipe, not in its arguments or in a file,
+cannot be copied to the clipboard, is explicitly wiped from memory after use, and is not written to
+the error log. Unlocking with a key file is not supported.
 
 ## Known limitations
 
@@ -84,11 +87,13 @@ is not written to the error log. Unlocking with a key file is not supported.
 | `K` / `Up`         | Move selection up                                                 |
 | `PgUp` / `PgDn`    | Move by a page                                                    |
 | `Home` / `End`     | Jump to the first or last row                                     |
-| `Enter`            | Expand or collapse the selected device                            |
+| `Enter` / Dbl-click| Expand or collapse the selected device                            |
 | `M`                | Mount the device or the selected partition, or unlock LUKS        |
 | `U`                | Unmount and lock the whole device, or the selected partition      |
 | `P`                | Unmount, lock and power off the device (also from a partition row) |
 | `R`                | Refresh the device list                                           |
+| `F10`              | Open the top menu bar (Device, Theme, Help)                       |
+| `F1`               | Show keybindings help                                             |
 | `Q` / `Esc`        | Quit                                                              |
 
 `Ctrl+C` also quits, including while a command is running.
@@ -100,8 +105,9 @@ make
 ./build/diskpoff-tui
 ```
 
-The `Makefile` passes the current commit hash to the compiler as the version shown in the TUI. A
-binary built with a plain `odin build` works too, but shows `unknown`.
+The `Makefile` expects `ovisiotui` in `SHARED_PATH` (default `..`, passed via
+`-collection:shared`), and passes the current commit hash to the compiler as the version shown in
+the TUI. Override `SHARED_PATH=/path/to/parent` if `ovisiotui` lives elsewhere.
 
 For a smaller binary, run `make release`. It optimizes for size and strips symbols; runtime checks
 stay enabled.
