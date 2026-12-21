@@ -1,5 +1,6 @@
 # TODO
 
+- [ ] add prepare-release skill, semantic versioning, CHANGELOG.md
 - [x] support luks lock and unlock work as mount/unmount (M on locked luks asks for password, U on luks unmounts dependent mounted volumes and locks)
   - Tested with stub commands, and `udisksctl unlock` alone with a loop device. A test in the TUI
     with a real removable LUKS drive is still needed.
