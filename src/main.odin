@@ -18,8 +18,16 @@ run :: proc() -> int {
 
 	context.allocator = tui.memcheck_begin()
 
+	cfg_dir := xdg_config_dir(context.temp_allocator)
+	saved_theme: Maybe(tui.Theme)
+	if cfg := load_config(cfg_dir); cfg.theme != "" {
+		if th, ok := find_theme_by_name(cfg.theme); ok {
+			saved_theme = th
+		}
+	}
+
 	app: App
-	app_init(&app)
+	app_init(&app, theme = saved_theme, config_dir = cfg_dir)
 	defer app_destroy(&app)
 
 	app_run(&app)

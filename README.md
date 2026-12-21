@@ -20,6 +20,8 @@ A terminal user interface (TUI) for managing removable disk devices on Linux, us
 - **Version**: the main pane title shows the commit the binary was built from, with `-dirty` added
   if there were uncommitted changes.
 - **Status line**: shows a spinner while a command runs, and reports errors.
+- **Config file**: the selected theme is saved to
+  `$XDG_CONFIG_HOME/diskpoff-tui/config` (by default `~/.config/diskpoff-tui/config`).
 - **Error log**: errors are appended, with UTC timestamps, to
   `$XDG_STATE_HOME/diskpoff-tui/errors.log` (by default `~/.local/state/diskpoff-tui/errors.log`).
 

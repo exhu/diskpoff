@@ -659,3 +659,75 @@ test_ui_quit_keys :: proc(t: ^testing.T) {
 		testing.expectf(t, !keep, "expected %q to quit", input)
 	}
 }
+
+@(test)
+test_config_dir :: proc(t: ^testing.T) {
+	testing.expect_value(t, config_dir("/cfg", "/home/u"), "/cfg/diskpoff-tui")
+	testing.expect_value(t, config_dir("", "/home/u"), "/home/u/.config/diskpoff-tui")
+	testing.expect_value(t, config_dir("relative", "/home/u"), "/home/u/.config/diskpoff-tui")
+	testing.expect_value(t, config_dir("", ""), "")
+}
+
+@(test)
+test_config_parse_load_save :: proc(t: ^testing.T) {
+	parsed := parse_config("# comment\n\nunknown = 123\n  theme = Turbo Vision (ASCII)  \r\n")
+	testing.expect_value(t, parsed.theme, "Turbo Vision (ASCII)")
+
+	testing.expect_value(t, parse_config("theme=\n").theme, "")
+	testing.expect_value(t, parse_config("no equals sign\n").theme, "")
+
+	temp, temp_err := os.make_directory_temp("", "diskpoff-cfg-test-*", context.temp_allocator)
+	testing.expect(t, temp_err == nil)
+	defer os.remove_all(temp)
+
+	dir := strings.concatenate({temp, "/sub/dir"}, context.temp_allocator)
+	testing.expect_value(t, load_config(dir).theme, "")
+	testing.expect_value(t, load_config("").theme, "")
+	testing.expect(t, !save_config("", Config{theme = "x"}))
+
+	testing.expect(t, save_config(dir, Config{theme = "Turbo Vision (ASCII)"}))
+	testing.expect_value(t, load_config(dir).theme, "Turbo Vision (ASCII)")
+}
+
+@(test)
+test_ui_theme_persistence :: proc(t: ^testing.T) {
+	temp, temp_err := os.make_directory_temp("", "diskpoff-theme-test-*", context.temp_allocator)
+	testing.expect(t, temp_err == nil)
+	defer os.remove_all(temp)
+
+	themes := tui.BUILTIN_THEMES
+	expected_name := themes[1]().name
+
+	{
+		be: tui.Test_Backend
+		tui.test_backend_init(&be, 80, 20)
+		defer tui.test_backend_destroy(&be)
+
+		app: App
+		app_init(&app, tui.test_backend(&be), config_dir = temp)
+		defer app_destroy(&app)
+
+		testing.expect(t, app_handle_event(&app, tui.event_of(.Activated, CMD_THEME_BASE + 1)))
+		testing.expect_value(t, app.active_theme, 1)
+	}
+
+	cfg := load_config(temp)
+	testing.expect_value(t, cfg.theme, expected_name)
+
+	restored, ok := find_theme_by_name(cfg.theme)
+	testing.expect(t, ok)
+	testing.expect_value(t, restored.name, expected_name)
+
+	{
+		be: tui.Test_Backend
+		tui.test_backend_init(&be, 80, 20)
+		defer tui.test_backend_destroy(&be)
+
+		app: App
+		app_init(&app, tui.test_backend(&be), theme = restored, config_dir = temp)
+		defer app_destroy(&app)
+
+		testing.expect_value(t, app.active_theme, 1)
+		testing.expect_value(t, tui.app_theme(&app.tui_app).name, expected_name)
+	}
+}

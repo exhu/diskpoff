@@ -96,13 +96,31 @@ App :: struct {
 	last_table_w:  int,
 	last_has_bar:  bool,
 	active_theme:  int,
+	config_dir:    string, // owned; empty disables config persistence
+}
+
+find_theme_by_name :: proc(name: string) -> (theme: tui.Theme, ok: bool) {
+	if name == "" {
+		return {}, false
+	}
+	for make_theme in tui.BUILTIN_THEMES {
+		t := make_theme()
+		if t.name == name {
+			return t, true
+		}
+	}
+	return {}, false
 }
 
 app_init :: proc(
 	app: ^App,
 	backend: Maybe(tui.Backend) = nil,
 	theme: Maybe(tui.Theme) = nil,
+	config_dir: string = "",
 ) {
+	if config_dir != "" {
+		app.config_dir = strings.clone(config_dir)
+	}
 	tui.text_model_init(&app.header_model)
 	tui.text_model_init(&app.status_model)
 	tui.list_model_init(&app.list_model)
@@ -215,6 +233,7 @@ app_destroy :: proc(app: ^App) {
 		delete(path)
 	}
 	delete(app.expanded)
+	delete(app.config_dir)
 	strings.builder_destroy(&app.status_raw)
 }
 
@@ -961,7 +980,19 @@ apply_theme_index :: proc(app: ^App, idx: int) {
 		tui.bool_model_set(&app.theme_checks[i], i == idx)
 	}
 	themes := tui.BUILTIN_THEMES
-	tui.app_set_theme(&app.tui_app, themes[idx]())
+	chosen := themes[idx]()
+	tui.app_set_theme(&app.tui_app, chosen)
+	if app.config_dir != "" {
+		if !save_config(app.config_dir, Config{theme = chosen.name}) {
+			log_error(
+				fmt.tprintf(
+					"Failed to save theme preference to %s/%s.",
+					app.config_dir,
+					CONFIG_FILE_NAME,
+				),
+			)
+		}
+	}
 	apply_styles(app)
 	rebuild_rows(app)
 }
