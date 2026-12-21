@@ -22,7 +22,7 @@ COLOR_STATUS :: ansi.CSI + "0;1;93;42" + ansi.SGR // yellow on green
 @(private = "file")
 COLOR_STATUS_ERROR :: ansi.CSI + "0;1;97;41" + ansi.SGR // white on red
 
-// Commit the binary was built from, passed in by build.sh
+// Commit the binary was built from, passed in by Makefile
 @(private = "file")
 VERSION :: #config(VERSION, "unknown")
 @(private = "file")
