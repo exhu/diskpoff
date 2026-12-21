@@ -388,13 +388,21 @@ is_ascii_theme :: proc(app: ^App) -> bool {
 }
 
 @(private = "file")
+padded_cell :: proc(s: string, width: int) -> string {
+	if width <= 0 {
+		return ""
+	}
+	return strings.concatenate({" ", truncate_or_pad(s, width - 1)}, context.temp_allocator)
+}
+
+@(private = "file")
 join_cells :: proc(cols: Column_Layout, dev, name, serial, mnt, divider: string) -> string {
 	return strings.concatenate(
 		{
 			truncate_or_pad(dev, cols.dev), divider,
-			truncate_or_pad(name, cols.name), divider,
-			truncate_or_pad(serial, cols.serial), divider,
-			truncate_or_pad(mnt, cols.mnt),
+			padded_cell(name, cols.name), divider,
+			padded_cell(serial, cols.serial), divider,
+			padded_cell(mnt, cols.mnt),
 		},
 		context.temp_allocator,
 	)
@@ -423,7 +431,7 @@ format_table :: proc(app: ^App, selected: int) {
 
 	// Leading space matches List_Box's 1-cell left margin so column dividers align
 	header := strings.concatenate(
-		{" ", join_cells(cols, "Device", " Model / Name", " Serial", " Mounted / Crypt", div)},
+		{" ", join_cells(cols, "Device", "Model / Name", "Serial", "Mounted / Crypt", div)},
 		context.temp_allocator,
 	)
 	tui.text_model_set(&app.header_model, header)
@@ -492,10 +500,10 @@ append_partition_rows :: proc(app: ^App, parts: []Partition_Info, disk_index: in
 		is_last := i + 1 == len(parts)
 		branch, continuation: string
 		if ascii {
-			branch = "+- "
+			branch = "+-"
 			continuation = "   " if is_last else "|  "
 		} else {
-			branch = "└─ " if is_last else "├─ "
+			branch = "└─" if is_last else "├─"
 			continuation = "   " if is_last else "│  "
 		}
 
@@ -506,10 +514,10 @@ append_partition_rows :: proc(app: ^App, parts: []Partition_Info, disk_index: in
 			disk_path = app.disks[disk_index].path,
 			is_swap = is_swap_partition(part),
 			is_locked = is_locked_luks(part),
-			dev_col = strings.concatenate({prefix, branch, part.path}, allocator),
-			name_col = strings.concatenate({" ", partition_description(part, allocator)}, allocator),
-			serial_col = " -",
-			mnt_col = strings.concatenate({" ", partition_mount_description(part, allocator)}, allocator),
+			dev_col = strings.concatenate({prefix, branch, " ", part.path}, allocator),
+			name_col = partition_description(part, allocator),
+			serial_col = "-",
+			mnt_col = partition_mount_description(part, allocator),
 			state = part.state,
 		})
 
@@ -551,15 +559,20 @@ rebuild_rows :: proc(app: ^App) {
 		switch disk.protection {
 		case .None:
 		case .Internal:
-			tag = "[internal] "
+			tag = "[internal]"
 		case .System:
-			tag = "[system] "
+			tag = "[system]"
 		}
 
-		mnt_col := " 0"
+		name_col := disk.name
+		if tag != "" {
+			name_col = strings.concatenate({tag, " ", disk.name}, allocator)
+		}
+
+		mnt_col := "0"
 		if total := total_mounted_or_unlocked(disk.state); total > 0 {
 			mnt_col = fmt.aprintf(
-				" %d (%d mnt, %d crypt)",
+				"%d (%d mnt, %d crypt)",
 				total, disk.mounted_count, disk.crypt_unlocked_count,
 				allocator = allocator,
 			)
@@ -571,8 +584,8 @@ rebuild_rows :: proc(app: ^App) {
 			path = disk.path,
 			disk_path = disk.path,
 			dev_col = disk.path,
-			name_col = strings.concatenate({" ", tag, disk.name}, allocator),
-			serial_col = strings.concatenate({" ", disk.serial}, allocator),
+			name_col = name_col,
+			serial_col = disk.serial,
 			mnt_col = mnt_col,
 			state = disk.state,
 		})
